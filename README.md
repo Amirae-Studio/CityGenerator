@@ -59,7 +59,7 @@ What the MakerLab integration does (`lib/makerlab/`):
   `EXPORT_USER_CANCELLED` (closed window / quota used up) is silent.
 - **Commercial license** – the "Commercial license" button calls
   `sdk.requestAccess("commercial_eeee")`; the host takes payment. Price comes
-  from the platform; locally it's **$99** (`originPrice: 99000`) in
+  from the platform; locally it's **$39** (`originPrice: 39000`; Pro is $8.99, `originPrice: 8990`) in
   `makerlab/config.json`. When owned, the button becomes a "Commercial" badge
   (updated from `onPaymentChange`).
 - **Errors** – checked by `error.code` against the SDK's `ERROR_CODE`.

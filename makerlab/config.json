@@ -23,22 +23,22 @@
       {
         "functionKey": "commercial_eeee",
         "functionName": "Commercial License",
-        "originPrice": 99000,
+        "originPrice": 39000,
         "originPriceDisplay": {
-          "amount": 99000,
+          "amount": 39000,
           "currency": "USD",
           "currencySign": "$",
-          "preferenceAmount": 99000,
+          "preferenceAmount": 39000,
           "preferenceCurrency": "USD",
           "preferenceCurrencySign": "$"
         },
         "discountConfig": {
-          "discountPrice": 99000,
+          "discountPrice": 39000,
           "discountPriceDisplay": {
-            "amount": 99000,
+            "amount": 39000,
             "currency": "USD",
             "currencySign": "$",
-            "preferenceAmount": 99000,
+            "preferenceAmount": 39000,
             "preferenceCurrency": "USD",
             "preferenceCurrencySign": "$"
           },
@@ -50,22 +50,22 @@
       {
         "functionKey": "pro_pack",
         "functionName": "City Generator Pro",
-        "originPrice": 6000,
+        "originPrice": 8990,
         "originPriceDisplay": {
-          "amount": 6000,
+          "amount": 8990,
           "currency": "USD",
           "currencySign": "$",
-          "preferenceAmount": 6000,
+          "preferenceAmount": 8990,
           "preferenceCurrency": "USD",
           "preferenceCurrencySign": "$"
         },
         "discountConfig": {
-          "discountPrice": 6000,
+          "discountPrice": 8990,
           "discountPriceDisplay": {
-            "amount": 6000,
+            "amount": 8990,
             "currency": "USD",
             "currencySign": "$",
-            "preferenceAmount": 6000,
+            "preferenceAmount": 8990,
             "preferenceCurrency": "USD",
             "preferenceCurrencySign": "$"
           },
