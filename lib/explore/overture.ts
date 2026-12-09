@@ -14,7 +14,7 @@ import { buildingHeight, buildingRoof, clipArea, groundFloating, outlineBase, ty
 
 const STAC = "https://stac.overturemaps.org";
 const Z = 14; // the archive's max zoom — every building is present here
-const MAX_TILES = 16;
+const MAX_TILES = 100; // a 5 km area near the poles still fits
 
 /**
  * Range reader for the archive that sends no Referer. Overture's CDN rejects
@@ -108,7 +108,7 @@ const latToY = (lat: number) => {
 
 // Dense city tiles are ~1 MB and range requests skip the HTTP cache, so keep
 // recent ones in memory — re-framing the same place then costs nothing.
-const TILE_CACHE_SIZE = 32;
+const TILE_CACHE_SIZE = 100;
 const tileCache = new Map<string, Promise<ArrayBuffer | null>>();
 
 function tileData(archive: PMTiles, x: number, y: number, signal?: AbortSignal) {

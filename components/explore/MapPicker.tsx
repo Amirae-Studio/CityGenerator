@@ -41,6 +41,8 @@ async function loadEngine(p: "mapbox" | "free"): Promise<Engine> {
   return engines[p]!;
 }
 import {
+  ChevronLeft,
+  ChevronRight,
   Circle,
   Crosshair,
   Heart,
@@ -59,11 +61,16 @@ import {
   X,
 } from "lucide-react";
 import Scrubber from "@/components/ui/Scrubber";
+import { ProBadge } from "@/components/ProUpsell";
+import { DE, FR, GB, JP, NL, US } from "country-flag-icons/react/3x2";
+import { CompassScale, formatDistance, niceScale } from "@/components/ui/CompassScale";
 import {
   bounds,
   customFrame,
   customIssue,
   formatMeters,
+  FREE_MAX_SIZE,
+  MAX_AREA_SIZE,
   pointInRing,
   shapeLngLatRing,
   shapePolygon,
@@ -237,20 +244,23 @@ const SHAPES: [ShapeKind, string, typeof Square][] = [
 const ACCENT = "#1fa463";
 
 export const MIN_SIZE = 150;
-export const MAX_SIZE = 2000;
+export const MAX_SIZE = MAX_AREA_SIZE;
 
 /** Screen distance (px) between the frame's top edge and its rotate knob. */
 const KNOB_GAP = 36;
 
 /** Quick-start places shown under the search, so a first-time visitor can try
  *  the app in one click. Each centres on a well-known, building-dense spot. */
-const PRESET_CITIES: { name: string; spot: string; center: LngLat }[] = [
-  { name: "Paris", spot: "Eiffel Tower", center: [2.2945, 48.8584] },
-  { name: "New York", spot: "Midtown Manhattan", center: [-73.9855, 40.758] },
-  { name: "London", spot: "Westminster", center: [-0.1246, 51.5007] },
-  { name: "Tokyo", spot: "Shibuya Crossing", center: [139.7005, 35.6595] },
-  { name: "Rome", spot: "Colosseum", center: [12.4922, 41.8902] },
-  { name: "Sydney", spot: "Opera House", center: [151.2153, -33.8568] },
+// To add a city: one line here. `country` is its ISO code (the flag); the
+// strip scrolls, so the list can grow as long as you like.
+type PresetCity = { name: string; spot: string; country: FlagCode; center: LngLat };
+const PRESET_CITIES: PresetCity[] = [
+  { name: "Paris", spot: "Eiffel Tower", country: "FR", center: [2.2945, 48.8584] },
+  { name: "New York", spot: "Midtown Manhattan", country: "US", center: [-73.9855, 40.758] },
+  { name: "London", spot: "Westminster", country: "GB", center: [-0.1246, 51.5007] },
+  { name: "Tokyo", spot: "Shibuya Crossing", country: "JP", center: [139.7005, 35.6595] },
+  { name: "Amsterdam", spot: "Anne Frank House", country: "NL", center: [4.8869, 52.3715] },
+  { name: "Frankfurt", spot: "Römer", country: "DE", center: [8.6821, 50.1109] },
 ];
 
 type SearchHit = {
@@ -347,7 +357,10 @@ export function MapPicker({
   onConfirm,
   busy,
   locked,
+  proOwned,
 }: {
+  /** Display only: hides the Pro tag on big areas. The real check runs on confirm. */
+  proOwned: boolean;
   shape: FrameShape;
   onShapeChange: (patch: Partial<FrameShape>) => void;
   onPlaceName: (name: string | null) => void;
@@ -384,6 +397,10 @@ export function MapPicker({
   const grabRef = useRef<Grab | null>(null);
   grabRef.current = grab;
   const [offscreen, setOffscreen] = useState(false);
+  /** Ground metres per screen pixel, for the scale bar. */
+  const [mpp, setMpp] = useState<number | null>(null);
+  /** Map bearing in degrees (the map can be turned with right-drag). */
+  const [bearing, setBearing] = useState(0);
 
   // Custom outline drawing. Points live in a ref so map handlers see them
   // without re-binding; `draftCount` re-renders the panel.
@@ -431,7 +448,7 @@ export function MapPicker({
       }
       // flyTo turns an explicit `duration: undefined` into NaN, so leave it out.
       const timing = fly && !instant ? { linear: false, speed: 1.6 } : { duration: instant ? 0 : 500 };
-      map.fitBounds(lngLatBounds(pts), { padding: fitPadding(), maxZoom: 18, ...timing });
+      map.fitBounds(lngLatBounds(pts), { padding: fitPadding(), maxZoom: 18, bearing: map.getBearing(), ...timing });
     },
     [fitPadding]
   );
@@ -613,13 +630,24 @@ export function MapPicker({
       zoom,
       maxZoom: 19,
       attributionControl: false,
-      dragRotate: false,
+      // Right-drag (or Ctrl-drag) turns the map; it stays flat (no tilt).
+      dragRotate: true,
       pitchWithRotate: false,
+      touchPitch: false,
     });
     mapRef.current = map;
-    map.touchZoomRotate.disableRotation();
     map.addControl(new gl.NavigationControl({ showCompass: false }), "top-right");
-    map.addControl(new gl.ScaleControl({ unit: "metric" }), "bottom-left");
+    // Our own scale bar and north arrow (MapCompass) replace the built-in scale.
+    let raf = 0;
+    const updateScale = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        setMpp(metersPerPixel(map.getZoom(), map.getCenter().lat));
+        setBearing(map.getBearing());
+      });
+    };
+    updateScale();
+    map.on("move", updateScale);
     map.addControl(new gl.AttributionControl({ compact: true }), "bottom-right");
 
     /** Mapbox failed (refused token, free limit or billing, missing style):
@@ -1003,6 +1031,7 @@ export function MapPicker({
       window.removeEventListener("mouseup", end);
       labelRef.current = null;
       gripRef.current = null;
+      cancelAnimationFrame(raf);
       map.remove();
       mapRef.current = null;
     };
@@ -1102,9 +1131,8 @@ export function MapPicker({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !ready) return;
-    const handlers = [map.dragPan, map.scrollZoom, map.doubleClickZoom, map.touchZoomRotate, map.keyboard, map.boxZoom];
+    const handlers = [map.dragPan, map.dragRotate, map.scrollZoom, map.doubleClickZoom, map.touchZoomRotate, map.keyboard, map.boxZoom];
     handlers.forEach((h) => (locked ? h.disable() : h.enable()));
-    if (!locked) map.touchZoomRotate.disableRotation();
     // First run opens on the frame, framed clear of the panel.
     fitFrame(shapeRef.current, { instant: !opened.current });
     opened.current = true;
@@ -1178,6 +1206,7 @@ export function MapPicker({
 
   const isCustom = shape.kind === "custom";
   const mPerMm = shape.size / PRINT_MM;
+  const bigArea = shape.size > FREE_MAX_SIZE;
 
   return (
     <div className="relative h-full w-full overflow-hidden max-md:[&_.mapboxgl-ctrl-top-right]:hidden [&_.mapboxgl-ctrl-top-right]:mr-1 [&_.mapboxgl-ctrl-top-right]:mt-1">
@@ -1186,6 +1215,10 @@ export function MapPicker({
       <div className="absolute inset-0">
         <div ref={containerRef} className="h-full w-full" />
       </div>
+
+      {mpp && !locked && (
+        <MapScale mpp={mpp} bearing={bearing} onReset={() => mapRef.current?.easeTo({ bearing: 0, duration: 450 })} />
+      )}
 
       {/* Search + basemap + quick-start cities */}
       {!locked && (
@@ -1215,20 +1248,9 @@ export function MapPicker({
               </button>
             )}
           </div>
-          <div className="flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
-            <span className="float-panel shrink-0 rounded-full px-2.5 py-1.5 text-[11.5px] text-cream/55">Try</span>
-            {PRESET_CITIES.map((c) => (
-              <button
-                key={c.name}
-                type="button"
-                onClick={() => flyToHit({ id: `preset-${c.name}`, title: c.name, subtitle: c.spot, center: c.center })}
-                title={`${c.spot}, ${c.name}`}
-                className="float-panel shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] text-cream/85 transition-colors hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
-              >
-                {c.name}
-              </button>
-            ))}
-          </div>
+          <CityStrip
+            onPick={(c) => flyToHit({ id: `preset-${c.name}`, title: c.name, subtitle: c.spot, center: c.center })}
+          />
         </div>
       )}
 
@@ -1414,6 +1436,7 @@ export function MapPicker({
                       <span className="sm:hidden">Drag the grip to move</span>
                       <span className="hidden sm:inline">Drag the frame to move</span>
                     </span>
+                    <span className="hidden lg:inline">Right-drag turns the map</span>
                     {isCustom ? (
                       <span className="hidden sm:inline">Drag points to reshape</span>
                     ) : (
@@ -1431,6 +1454,12 @@ export function MapPicker({
                     {PRINT_MM / 10} cm print · 1 mm ≈ {mPerMm < 10 ? mPerMm.toFixed(1) : Math.round(mPerMm)} m
                     {shape.size > 1200 && <span className="text-[var(--accent-text)]"> · large areas take longer</span>}
                   </p>
+                  {bigArea && !proOwned && (
+                    <p className="m-0 mt-1 flex items-center gap-1.5 text-[11.5px] text-cream/60">
+                      <ProBadge owned={false} />
+                      Areas over {FREE_MAX_SIZE / 1000} km come with Pro
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1438,7 +1467,7 @@ export function MapPicker({
                   onClick={onConfirm}
                   className="shrink-0 rounded-full btn-primary px-5 py-[10px] text-[13px] transition-transform duration-300 hover:scale-[1.03] disabled:opacity-50"
                 >
-                  Use this area
+                  {bigArea && !proOwned ? "Unlock Pro & use area" : "Use this area"}
                 </button>
               </div>
             </>
@@ -1446,6 +1475,100 @@ export function MapPicker({
         </div>
       )}
     </div>
+  );
+}
+
+/** Flags for the quick-start cities (bundled SVGs: Windows has no flag emoji). Add one here with a new country. */
+const FLAGS = { DE, FR, GB, JP, NL, US };
+type FlagCode = keyof typeof FLAGS;
+
+/**
+ * Quick-start cities: one bar with flag chips that scrolls sideways, with
+ * arrows at whichever end has more — any number of cities fits.
+ */
+function CityStrip({ onPick }: { onPick: (c: PresetCity) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [ends, setEnds] = useState({ left: false, right: false });
+  const check = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    setEnds({ left: el.scrollLeft > 2, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 2 });
+  }, []);
+  useEffect(() => {
+    check();
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [check]);
+  const nudge = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * 180, behavior: "smooth" });
+  const fade = `linear-gradient(90deg, ${ends.left ? "transparent 0, #000 28px" : "#000 0"}, ${
+    ends.right ? "#000 calc(100% - 28px), transparent 100%" : "#000 100%"
+  })`;
+  return (
+    <div className="float-panel flex h-10 items-center gap-1 rounded-2xl pl-3 pr-1">
+      <span className="shrink-0 pr-1 font-mono text-[9.5px] font-semibold uppercase tracking-[0.14em] text-cream/45">Try</span>
+      <button
+        type="button"
+        onClick={() => nudge(-1)}
+        aria-label="More cities to the left"
+        className={`flex h-7 w-6 shrink-0 items-center justify-center rounded-lg text-cream/60 transition hover:bg-cream/[0.06] hover:text-cream ${
+          ends.left ? "" : "pointer-events-none opacity-0"
+        }`}
+      >
+        <ChevronLeft size={15} />
+      </button>
+      <div
+        ref={ref}
+        onScroll={check}
+        className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto scroll-smooth [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        style={{ maskImage: fade, WebkitMaskImage: fade }}
+      >
+        {PRESET_CITIES.map((c) => {
+          const Flag = FLAGS[c.country];
+          return (
+            <button
+              key={c.name}
+              type="button"
+              onClick={() => onPick(c)}
+              title={`${c.spot}, ${c.name}`}
+              className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] text-cream/85 transition-colors hover:bg-[rgba(31,164,99,0.1)] hover:text-[var(--accent-text)]"
+            >
+              <Flag
+                title={c.country}
+                className="h-[11px] w-[16px] shrink-0 overflow-hidden rounded-[2px] shadow-[0_0_0_0.5px_rgba(0,0,0,0.25)]"
+              />
+              {c.name}
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        onClick={() => nudge(1)}
+        aria-label="More cities to the right"
+        className={`flex h-7 w-6 shrink-0 items-center justify-center rounded-lg text-cream/60 transition hover:bg-cream/[0.06] hover:text-cream ${
+          ends.right ? "" : "pointer-events-none opacity-0"
+        }`}
+      >
+        <ChevronRight size={15} />
+      </button>
+    </div>
+  );
+}
+
+/** The map's compass and scale bar (top right, under the zoom buttons). */
+function MapScale({ mpp, bearing, onReset }: { mpp: number; bearing: number; onReset: () => void }) {
+  const { value, px } = niceScale(mpp, 110);
+  return (
+    <CompassScale
+      heading={-bearing}
+      label={formatDistance(value)}
+      px={px}
+      onReset={onReset}
+      className="absolute right-3 top-[132px] z-10 md:top-[104px]"
+    />
   );
 }
 

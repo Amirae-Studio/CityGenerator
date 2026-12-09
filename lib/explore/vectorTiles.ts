@@ -20,7 +20,7 @@ import { roadKind } from "./roads";
 
 const TILEJSON = "https://tiles.openfreemap.org/planet";
 const Z = 14; // the only zoom that carries every building
-const MAX_TILES = 16;
+const MAX_TILES = 100; // a 5 km area near the poles still fits
 
 const ROAD_WIDTH: Record<string, number> = {
   motorway: 16,

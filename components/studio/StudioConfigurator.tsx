@@ -20,11 +20,11 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { BackButton } from "@/components/ui/BackButton";
 import { StepPills } from "@/components/StepPills";
 import type { ModelFile } from "@/lib/types";
-import type { BuildingEditor, GizmoMode } from "./StudioScene";
+import type { BuildingEditor, GizmoMode, SceneCompass } from "./StudioScene";
 import { BuildingsPanel } from "./BuildingsPanel";
 import { exportTo3MF, collectTransformedMeshes, type ExtraPlate } from "@/lib/3mfExporter";
 import Scrubber from "../ui/Scrubber";
-import { Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Road, Ruler, Shrub, TreePine } from "lucide-react";
+import { ArrowUpRight, Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Road, Ruler, Shrub, TreePine } from "lucide-react";
 import { SizePanel, BED_MARGIN, type Dims, type SizeAxis } from "./SizePanel";
 import { FramePanel } from "./FramePanel";
 import { buildFrame, frameSTL, seatHeight, FRAME_DEFAULTS, type FrameBuild, type FrameOptions } from "@/lib/frame";
@@ -82,7 +82,10 @@ export function StudioConfigurator({
   onBack,
   terrainControl,
   outline,
+  geo,
 }: {
+  /** Where the model sits in the real world: the frame's rotation on the map and metres per printed mm. */
+  geo?: { north: number; metersPerMm: number };
   type?: "explore" | "building";
   city: { slug: string; name: string };
   location: { slug: string; name: string; area: string; coords: string };
@@ -98,6 +101,10 @@ export function StudioConfigurator({
   outline?: [number, number][];
 }) {
   const meshRef = useRef<THREE.Object3D | null>(null);
+  const compass = useMemo<SceneCompass>(
+    () => ({ north: geo?.north ?? 0, metersPerMm: geo?.metersPerMm, getModel: () => meshRef.current }),
+    [geo?.north, geo?.metersPerMm]
+  );
   const ml = useMakerLab();
   const { mode: themeMode } = useTheme();
   const light = themeMode === "light";
@@ -770,6 +777,7 @@ export function StudioConfigurator({
             buildings={buildingEditor}
             onTarget={handleTarget}
             onTransform={syncFromMesh}
+            compass={compass}
             frame={
               frameOn && frame && seat
                 ? {
@@ -792,6 +800,29 @@ export function StudioConfigurator({
                 : "Drag to orbit · "}
             scroll to zoom · right-drag to pan
           </div>
+
+          {/* Sister project: finished, framed city models. */}
+          <a
+            href="https://frame-city.vercel.app/"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Visit FrameCity"
+            className="group absolute bottom-4 right-4 hidden max-w-[260px] items-center gap-2.5 rounded-xl border border-cream/[0.12] bg-deep/60 py-2 pl-2 pr-3 backdrop-blur-[6px] transition-colors hover:border-cream/30 hover:bg-deep/80 xl:flex"
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cream/[0.14] bg-cream/[0.04]">
+              <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden className="text-cream/75">
+                <rect x="1.5" y="1.5" width="15" height="15" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.3" />
+                <path d="M4.5 13.5V9h2v4.5M7.5 13.5V5.5h2.5v8M11 13.5V8h2.5v5.5" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinejoin="round" />
+              </svg>
+            </span>
+            <span className="min-w-0 leading-tight">
+              <span className="flex items-center gap-1 text-[12px] font-semibold text-cream/85">
+                FrameCity
+                <ArrowUpRight size={12} className="text-cream/45 transition-transform group-hover:-translate-y-px group-hover:translate-x-px" />
+              </span>
+              <span className="block text-[10.5px] text-cream/50">Click here for hand made models</span>
+            </span>
+          </a>
         </div>
 
         {/* Left Dashboard Dock & Collapsible Drawer Container */}

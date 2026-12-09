@@ -110,6 +110,10 @@ export function customFrame(points: LngLat[]): Pick<FrameShape, "center" | "size
   return { center, size: Math.max(b.maxX - b.minX, b.maxY - b.minY) };
 }
 
+/** Biggest area a frame can cover; above FREE_MAX_SIZE it needs Pro. */
+export const MAX_AREA_SIZE = 5000;
+export const FREE_MAX_SIZE = 2000;
+
 /** Why a drawn outline can't be used, or null when it's fine. */
 export function customIssue(points: LngLat[] | undefined, maxSize: number): string | null {
   if (!points || points.length < 3) return "Add at least 3 points";

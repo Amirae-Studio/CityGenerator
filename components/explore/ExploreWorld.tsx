@@ -8,7 +8,8 @@ import { BuyProButton } from "@/components/ProUpsell";
 import Scrubber from "@/components/ui/Scrubber";
 import { BackButton } from "@/components/ui/BackButton";
 import { StepPills } from "@/components/StepPills";
-import { bounds, formatMeters, shapePolygon, type FrameShape } from "@/lib/explore/geo";
+import { bounds, formatMeters, FREE_MAX_SIZE, shapePolygon, type FrameShape } from "@/lib/explore/geo";
+import { usePro } from "@/lib/makerlab/usePro";
 import { fetchMapData, type OsmData } from "@/lib/explore/osm";
 import { loadHeights, shapeTerrain, type HeightSampler } from "@/lib/explore/elevation";
 import { TerrainModePicker, type TerrainChoice } from "./TerrainModePicker";
@@ -80,6 +81,7 @@ export function ExploreWorld() {
   const [tree, setTree] = useState<TreeTemplate | null>(null);
   /** The model builder module, loaded with the first scan. */
   const [builder, setBuilder] = useState<Builder | null>(null);
+  const pro = usePro();
   const abortRef = useRef<AbortController | null>(null);
   const buildId = useRef(0);
   const rebuildTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -102,6 +104,13 @@ export function ExploreWorld() {
   // The model is built squared up (the map rotation undone), so its outline
   // is the shape without rotation; the Studio's frame follows it.
   const scanShape = scan?.shape;
+  const geo = useMemo(
+    () =>
+      scanShape
+        ? { north: scanShape.kind === "custom" ? 0 : scanShape.rotation, metersPerMm: scanShape.size / PRINT_MM }
+        : undefined,
+    [scanShape]
+  );
   const outline = useMemo(() => (scanShape ? shapePolygon({ ...scanShape, rotation: 0 }) : undefined), [scanShape]);
 
   const layers = useMemo(
@@ -120,6 +129,15 @@ export function ExploreWorld() {
   }, [files]);
 
   async function startScan() {
+    // Areas over 2 km are Pro: the host checks (or sells) it before anything loads.
+    if (shape.size > FREE_MAX_SIZE && !(await pro.unlock())) {
+      setError(
+        pro.available
+          ? `Areas over ${FREE_MAX_SIZE / 1000} km need Pro. Make the frame smaller or unlock Pro.`
+          : `Areas over ${FREE_MAX_SIZE / 1000} km are part of Pro, available in City Generator on MakerWorld.`
+      );
+      return;
+    }
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -224,6 +242,7 @@ export function ExploreWorld() {
         }}
         onBack={() => setPhase("customize")}
         outline={outline}
+        geo={geo}
         terrainControl={
           scan.heights.flat ? undefined : { ...terrain, busy: rebuilding, onChange: changeTerrainInStudio }
         }
@@ -262,8 +281,9 @@ export function ExploreWorld() {
             onShapeChange={patchShape}
             onPlaceName={setPlaceName}
             onConfirm={startScan}
-            busy={phase !== "map"}
+            busy={phase !== "map" || pro.busy}
             locked={phase !== "map"}
+            proOwned={pro.owned}
           />
         </Suspense>
 

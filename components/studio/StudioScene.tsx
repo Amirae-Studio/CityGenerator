@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { Canvas, useLoader, useThree } from "@react-three/fiber";
+import { Canvas, useFrame, useLoader, useThree } from "@react-three/fiber";
 import {
   OrbitControls,
   TransformControls,
@@ -28,6 +28,7 @@ import {
 } from "./buildingEditor";
 import { MINOR_ROAD_KINDS } from "@/lib/explore/roads";
 import type { ModelFile } from "@/lib/types";
+import { CompassScale, formatDistance, formatPrint, niceScale } from "@/components/ui/CompassScale";
 
 export type GizmoMode = "translate" | "rotate" | "scale";
 
@@ -882,6 +883,140 @@ function LoadingOverlay() {
   );
 }
 
+/** What the compass needs to know about the model. */
+export type SceneCompass = {
+  /** The map frame's rotation (deg clockwise from north): the model was built turned back by it. */
+  north: number;
+  /** Real metres per printed millimetre at the model's built size (unknown for non-map models). */
+  metersPerMm?: number;
+  /** The model object, for any turn or scale the user gave it in the Studio. */
+  getModel: () => THREE.Object3D | null;
+};
+
+type CompassReading = { heading: number; unitsPerPx: number; real: boolean; mmPerPx: number };
+
+/** Hands readings from the render loop to the overlay without re-rendering the scene. */
+function compassBus() {
+  return {
+    listen: null as ((r: CompassReading) => void) | null,
+    /** Set by the probe: turns the camera so north is up. */
+    reset: null as (() => void) | null,
+  };
+}
+type CompassBus = ReturnType<typeof compassBus>;
+
+/**
+ * Inside the Canvas: each frame, works out where real north points on screen
+ * (the model's north projected through the camera, so orbiting turns the
+ * needle) and how many metres one screen pixel covers at the orbit target.
+ */
+function CompassProbe({ compass, bus }: { compass: SceneCompass; bus: CompassBus }) {
+  const { camera, size, controls } = useThree();
+  const last = useRef<CompassReading | null>(null);
+  const spin = useRef<{ from: number; to: number; t0: number } | null>(null);
+  const v = useMemo(() => ({ a: new THREE.Vector3(), b: new THREE.Vector3(), n: new THREE.Vector3(), q: new THREE.Quaternion() }), []);
+
+  const northWorld = () => {
+    // Built model: north is -Z turned by the frame's rotation (see buildModel).
+    const r = (compass.north * Math.PI) / 180;
+    v.n.set(-Math.sin(r), 0, -Math.cos(r));
+    const model = compass.getModel();
+    if (model) v.n.applyQuaternion(model.getWorldQuaternion(v.q));
+    v.n.y = 0;
+    return v.n.lengthSq() > 1e-9 ? v.n.normalize() : v.n.set(0, 0, -1);
+  };
+
+  useEffect(() => {
+    bus.reset = () => {
+      const target = (controls as unknown as { target?: THREE.Vector3 } | null)?.target;
+      if (!target) return;
+      const n = northWorld();
+      // Camera on the south side of the target, looking north.
+      const off = camera.position.clone().sub(target);
+      const from = Math.atan2(off.x, off.z);
+      const to = Math.atan2(-n.x, -n.z);
+      let d = to - from;
+      d = Math.atan2(Math.sin(d), Math.cos(d));
+      spin.current = { from, to: from + d, t0: performance.now() };
+    };
+    return () => {
+      bus.reset = null;
+    };
+    // northWorld reads the latest props through compass/getModel.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bus, camera, controls, compass]);
+
+  useFrame(() => {
+    const ctl = controls as unknown as { target?: THREE.Vector3; update?: () => void } | null;
+    const target = ctl?.target;
+    if (!target) return;
+
+    if (spin.current) {
+      const { from, to, t0 } = spin.current;
+      const k = Math.min(1, (performance.now() - t0) / 450);
+      const e = 1 - (1 - k) ** 3;
+      const off = camera.position.clone().sub(target);
+      const h = Math.hypot(off.x, off.z);
+      const ang = from + (to - from) * e;
+      camera.position.set(target.x + Math.sin(ang) * h, camera.position.y, target.z + Math.cos(ang) * h);
+      camera.lookAt(target);
+      ctl.update?.();
+      if (k >= 1) spin.current = null;
+    }
+
+    const n = northWorld();
+    v.a.copy(target).project(camera);
+    v.b.copy(target).addScaledVector(n, 0.5).project(camera);
+    const dx = (v.b.x - v.a.x) * size.width;
+    const dy = (v.b.y - v.a.y) * size.height;
+    const heading = Math.hypot(dx, dy) < 1e-6 ? 0 : (Math.atan2(dx, dy) * 180) / Math.PI;
+
+    const dist = camera.position.distanceTo(target);
+    const fov = (camera as THREE.PerspectiveCamera).fov ?? 40;
+    const worldPerPx = (2 * dist * Math.tan((fov * Math.PI) / 360)) / size.height;
+    const mmPerPx = worldPerPx / MM;
+    const scale = compass.getModel()?.getWorldScale(v.a).x ?? 1;
+    const real = !!compass.metersPerMm;
+    const unitsPerPx = real ? (mmPerPx * compass.metersPerMm!) / (scale || 1) : mmPerPx;
+
+    const p = last.current;
+    if (
+      !p ||
+      Math.abs(p.heading - heading) > 0.3 ||
+      Math.abs(p.unitsPerPx - unitsPerPx) / unitsPerPx > 0.004 ||
+      p.real !== real
+    ) {
+      last.current = { heading, unitsPerPx, real, mmPerPx };
+      bus.listen?.(last.current);
+    }
+  });
+  return null;
+}
+
+/** The overlay (top right of the viewport), fed by CompassProbe. */
+function StudioCompass({ bus }: { bus: CompassBus }) {
+  const [r, setR] = useState<CompassReading | null>(null);
+  useEffect(() => {
+    bus.listen = setR;
+    return () => {
+      bus.listen = null;
+    };
+  }, [bus]);
+  if (!r) return null;
+  const { value, px } = niceScale(r.unitsPerPx, 100);
+  const printMm = (value / r.unitsPerPx) * r.mmPerPx;
+  return (
+    <CompassScale
+      heading={r.heading}
+      label={r.real ? formatDistance(value) : formatPrint(value)}
+      px={px}
+      sub={r.real ? `${formatPrint(printMm)} on the print` : undefined}
+      onReset={() => bus.reset?.()}
+      className="pointer-events-auto absolute right-4 top-4 z-10 hidden md:flex"
+    />
+  );
+}
+
 function StudioCameraControls() {
   return (
     <OrbitControls
@@ -908,7 +1043,9 @@ export default function StudioScene({
   onTarget,
   onTransform,
   frame,
+  compass,
 }: {
+  compass?: SceneCompass;
   frame?: SceneFrame | null;
   buildings?: BuildingEditor;
   bedW: number;
@@ -922,6 +1059,7 @@ export default function StudioScene({
   onTransform: (o: THREE.Object3D) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const bus = useMemo(compassBus, []);
   return (
     <div className="relative h-full w-full">
     <Canvas
@@ -977,8 +1115,10 @@ export default function StudioScene({
       )}
 
       <StudioCameraControls />
+      {compass && <CompassProbe compass={compass} bus={bus} />}
     </Canvas>
     {busy && <LoadingOverlay />}
+    {compass && <StudioCompass bus={bus} />}
     </div>
   );
 }
