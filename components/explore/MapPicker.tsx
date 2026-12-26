@@ -63,7 +63,7 @@ import {
 import Scrubber from "@/components/ui/Scrubber";
 import { ProBadge } from "@/components/ProUpsell";
 import { DE, FR, GB, JP, NL, US } from "country-flag-icons/react/3x2";
-import { CompassScale, formatDistance, niceScale } from "@/components/ui/CompassScale";
+import { ScaleBar, formatDistance, niceScale } from "@/components/ui/ScaleBar";
 import {
   bounds,
   customFrame,
@@ -637,7 +637,7 @@ export function MapPicker({
     });
     mapRef.current = map;
     map.addControl(new gl.NavigationControl({ showCompass: false }), "top-right");
-    // Our own scale bar and north arrow (MapCompass) replace the built-in scale.
+    // Our own scale bar (MapScale) replaces the built-in scale.
     let raf = 0;
     const updateScale = () => {
       cancelAnimationFrame(raf);
@@ -1216,9 +1216,9 @@ export function MapPicker({
         <div ref={containerRef} className="h-full w-full" />
       </div>
 
-      {mpp && !locked && (
+      {/* {mpp && !locked && (
         <MapScale mpp={mpp} bearing={bearing} onReset={() => mapRef.current?.easeTo({ bearing: 0, duration: 450 })} />
-      )}
+      )} */}
 
       {/* Search + basemap + quick-start cities */}
       {!locked && (
@@ -1558,19 +1558,21 @@ function CityStrip({ onPick }: { onPick: (c: PresetCity) => void }) {
   );
 }
 
-/** The map's compass and scale bar (top right, under the zoom buttons). */
-function MapScale({ mpp, bearing, onReset }: { mpp: number; bearing: number; onReset: () => void }) {
-  const { value, px } = niceScale(mpp, 110);
-  return (
-    <CompassScale
-      heading={-bearing}
-      label={formatDistance(value)}
-      px={px}
-      onReset={onReset}
-      className="absolute right-3 top-[132px] z-10 md:top-[104px]"
-    />
-  );
-}
+/** The map's scale bar (top right, under the zoom buttons). A turned map also gets a way back to north-up. */
+// function MapScale({ mpp, bearing, onReset }: { mpp: number; bearing: number; onReset: () => void }) {
+//   const { value, px } = niceScale(mpp, 110);
+//   const turned = Math.abs((((bearing % 360) + 540) % 360) - 180) > 0.5;
+//   return (
+//     <div className="absolute right-3 top-[132px] z-10 flex flex-col items-end gap-2 md:top-[104px]">
+//       <ScaleBar label={formatDistance(value)} px={px} />
+//       {turned && (
+//         <button type="button" onClick={onReset} className="float-panel rounded-full px-3 py-1.5 text-[11.5px] text-cream/75 hover:text-cream">
+//           Straighten map
+//         </button>
+//       )}
+//     </div>
+//   );
+// }
 
 function emptyFc(): GeoJSON.FeatureCollection {
   return { type: "FeatureCollection", features: [] };

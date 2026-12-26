@@ -20,15 +20,12 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { zipSync, strToU8 } from "fflate";
 import { MM } from "./studio";
+import { cleanAndWeldGeometry, type MeshEntry } from "./weld";
 import { loadBambuProfile, profileBed, projectSettings, type BambuProfile } from "./bambuProject";
 
 // ----- Types -----
 
-export interface MeshEntry {
-  geometry: THREE.BufferGeometry;
-  color: string; // "#RRGGBB"
-  name: string;
-}
+export type { MeshEntry };
 
 // ----- Helpers -----
 
@@ -40,173 +37,6 @@ function getMaterialColor(mat: THREE.Material | THREE.Material[]): string {
     return "#" + c.getHexString().toUpperCase();
   }
   return "#FFFFFF";
-}
-
-/**
- * Welds duplicate vertices using spatial hashing, eliminates zero-area/degenerate
- * triangles, removes duplicate faces, ensures consistent outward CCW winding order,
- * and eliminates unreferenced vertices.
- */
-export function cleanAndWeldGeometry(
-  geom: THREE.BufferGeometry,
-  isFlippedMatrix = false,
-  tolerance = 1e-4
-): THREE.BufferGeometry {
-  const posAttr = geom.attributes.position as THREE.BufferAttribute | undefined;
-  if (!posAttr || posAttr.count === 0) return geom;
-
-  // 1. Build spatial hash table to weld duplicate vertices
-  const invTol = 1 / tolerance;
-  const uniquePositions: number[] = [];
-  const coordMap = new Map<string, number>();
-  const oldToNewIndex: number[] = [];
-
-  const vCount = posAttr.count;
-  for (let i = 0; i < vCount; i++) {
-    const x = posAttr.getX(i);
-    const y = posAttr.getY(i);
-    const z = posAttr.getZ(i);
-
-    const key = `${Math.round(x * invTol)}_${Math.round(y * invTol)}_${Math.round(z * invTol)}`;
-    let newIdx = coordMap.get(key);
-    if (newIdx === undefined) {
-      newIdx = uniquePositions.length / 3;
-      coordMap.set(key, newIdx);
-      uniquePositions.push(x, y, z);
-    }
-    oldToNewIndex.push(newIdx);
-  }
-
-  // 2. Map existing triangles to welded indices
-  const rawTriangles: [number, number, number][] = [];
-  const index = geom.index;
-  if (index) {
-    const count = index.count;
-    for (let i = 0; i < count; i += 3) {
-      const a = oldToNewIndex[index.getX(i)];
-      const b = oldToNewIndex[index.getX(i + 1)];
-      const c = oldToNewIndex[index.getX(i + 2)];
-      if (isFlippedMatrix) {
-        rawTriangles.push([a, c, b]);
-      } else {
-        rawTriangles.push([a, b, c]);
-      }
-    }
-  } else {
-    for (let i = 0; i < vCount; i += 3) {
-      if (i + 2 < vCount) {
-        const a = oldToNewIndex[i];
-        const b = oldToNewIndex[i + 1];
-        const c = oldToNewIndex[i + 2];
-        if (isFlippedMatrix) {
-          rawTriangles.push([a, c, b]);
-        } else {
-          rawTriangles.push([a, b, c]);
-        }
-      }
-    }
-  }
-
-  // 3. Filter degenerate, zero-area, and duplicate triangles
-  const validTriangles: [number, number, number][] = [];
-  const faceSet = new Set<string>();
-
-  for (const [a, b, c] of rawTriangles) {
-    // Degenerate check: identical vertices
-    if (a === b || b === c || c === a) continue;
-
-    const ax = uniquePositions[a * 3];
-    const ay = uniquePositions[a * 3 + 1];
-    const az = uniquePositions[a * 3 + 2];
-
-    const bx = uniquePositions[b * 3];
-    const by = uniquePositions[b * 3 + 1];
-    const bz = uniquePositions[b * 3 + 2];
-
-    const cx = uniquePositions[c * 3];
-    const cy = uniquePositions[c * 3 + 1];
-    const cz = uniquePositions[c * 3 + 2];
-
-    // Edge vectors
-    const abx = bx - ax, aby = by - ay, abz = bz - az;
-    const acx = cx - ax, acy = cy - ay, acz = cz - az;
-
-    // Cross product
-    const nx = aby * acz - abz * acy;
-    const ny = abz * acx - abx * acz;
-    const nz = abx * acy - aby * acx;
-    const lenSq = nx * nx + ny * ny + nz * nz;
-
-    // Zero-area / collinear triangle check (< 1e-10 mm^2)
-    if (lenSq < 1e-10) continue;
-
-    // Duplicate face check (canonical orientation)
-    const sorted = [a, b, c].slice().sort((x, y) => x - y);
-    const faceKey = `${sorted[0]}_${sorted[1]}_${sorted[2]}`;
-    if (faceSet.has(faceKey)) continue;
-    faceSet.add(faceKey);
-
-    validTriangles.push([a, b, c]);
-  }
-
-  if (validTriangles.length === 0) return geom;
-
-  // 4. Calculate signed volume to ensure outward-facing normals
-  let signedVolume6 = 0;
-  for (const [a, b, c] of validTriangles) {
-    const ax = uniquePositions[a * 3], ay = uniquePositions[a * 3 + 1], az = uniquePositions[a * 3 + 2];
-    const bx = uniquePositions[b * 3], by = uniquePositions[b * 3 + 1], bz = uniquePositions[b * 3 + 2];
-    const cx = uniquePositions[c * 3], cy = uniquePositions[c * 3 + 1], cz = uniquePositions[c * 3 + 2];
-    signedVolume6 +=
-      ax * (by * cz - bz * cy) +
-      ay * (bz * cx - bx * cz) +
-      az * (bx * cy - by * cx);
-  }
-
-  // If signed volume is negative, flip all faces to maintain CCW outward orientation
-  const flipWinding = signedVolume6 < -1e-5;
-
-  // 5. Compact vertex list to remove unreferenced vertices
-  const referencedOld = new Set<number>();
-  validTriangles.forEach(([a, b, c]) => {
-    referencedOld.add(a);
-    referencedOld.add(b);
-    referencedOld.add(c);
-  });
-
-  const finalPositions: number[] = [];
-  const remapIndex = new Map<number, number>();
-  referencedOld.forEach((oldIdx) => {
-    remapIndex.set(oldIdx, finalPositions.length / 3);
-    finalPositions.push(
-      uniquePositions[oldIdx * 3],
-      uniquePositions[oldIdx * 3 + 1],
-      uniquePositions[oldIdx * 3 + 2]
-    );
-  });
-
-  const finalIndices: number[] = [];
-  validTriangles.forEach(([a, b, c]) => {
-    const ra = remapIndex.get(a)!;
-    const rb = remapIndex.get(b)!;
-    const rc = remapIndex.get(c)!;
-    if (flipWinding) {
-      finalIndices.push(ra, rc, rb);
-    } else {
-      finalIndices.push(ra, rb, rc);
-    }
-  });
-
-  const cleanGeom = new THREE.BufferGeometry();
-  cleanGeom.setAttribute(
-    "position",
-    new THREE.Float32BufferAttribute(finalPositions, 3)
-  );
-  cleanGeom.setIndex(finalIndices);
-  cleanGeom.computeVertexNormals();
-  cleanGeom.computeBoundingBox();
-
-  return cleanGeom;
 }
 
 /**
@@ -362,9 +192,11 @@ export function collectTransformedMeshes(root: THREE.Object3D, plateCenter: [num
 // transform, and Metadata/model_settings.config naming each part's filament
 // and each plate's objects.
 
-/** One printable object, alone on its own plate. Parts are in plate millimetres, Z up. */
+/** One printable object. Parts are in plate millimetres, Z up. */
 type PlateObject = {
   name: string;
+  /** Plate it prints on, from 0. Puzzle pieces share plates; anything else has its own. */
+  plate: number;
   entries: MeshEntry[];
   /** Where this plate starts in Bambu's plate grid, mm. */
   origin: [number, number];
@@ -439,6 +271,17 @@ function excludeBox(cfg: Record<string, unknown>): THREE.Box2 | null {
   return box.isEmpty() || box.getSize(new THREE.Vector2()).x === 0 ? null : box;
 }
 
+/** Everything on a plate as one object, to find room around it. */
+const byPlate = (objects: PlateObject[]): PlateObject[] => {
+  const out: PlateObject[] = [];
+  for (const o of objects) {
+    const p = out[o.plate];
+    if (p) p.entries = [...p.entries, ...o.entries];
+    else out[o.plate] = { ...o };
+  }
+  return out;
+};
+
 const BAMBU_VERSION = "02.08.02.60";
 
 const xmlAttr = (v: string) =>
@@ -483,7 +326,8 @@ function buildBambuProject(plates: PlateObject[], profile: BambuProfile, bed: [n
   const resources: string[] = [];
   const items: string[] = [];
   const objectsConfig: string[] = [];
-  const platesConfig: string[] = [];
+  const instances: string[][] = [];
+  const plateNames: string[] = [];
   const assemble: string[] = [];
 
   plates.forEach((plate, pi) => {
@@ -528,20 +372,26 @@ function buildBambuProject(plates: PlateObject[], profile: BambuProfile, bed: [n
           .join("") +
         "  </object>\n"
     );
-    platesConfig.push(
-      "  <plate>\n" +
-        '    <metadata key="plater_id" value="' + (pi + 1) + '"/>\n' +
-        '    <metadata key="plater_name" value="' + xmlAttr(plate.name) + '"/>\n' +
-        '    <metadata key="locked" value="false"/>\n' +
-        "    <model_instance>\n" +
+    plateNames[plate.plate] ??= plate.name;
+    (instances[plate.plate] ??= []).push(
+      "    <model_instance>\n" +
         '      <metadata key="object_id" value="' + objectId + '"/>\n' +
         '      <metadata key="instance_id" value="0"/>\n' +
         '      <metadata key="identify_id" value="' + (1000 + pi) + '"/>\n' +
-        "    </model_instance>\n" +
-        "  </plate>\n"
+        "    </model_instance>\n"
     );
     assemble.push('   <assemble_item object_id="' + objectId + '" instance_id="0" transform="' + t + '" offset="0 0 0"/>\n');
   });
+
+  const platesConfig = instances.map(
+    (list, i) =>
+      "  <plate>\n" +
+      '    <metadata key="plater_id" value="' + (i + 1) + '"/>\n' +
+      '    <metadata key="plater_name" value="' + xmlAttr(plateNames[i]) + '"/>\n' +
+      '    <metadata key="locked" value="false"/>\n' +
+      list.join("") +
+      "  </plate>\n"
+  );
 
   const modelXML =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
@@ -564,7 +414,7 @@ function buildBambuProject(plates: PlateObject[], profile: BambuProfile, bed: [n
   const cfg = profile.config;
   const width = Number(cfg.prime_tower_width) || 35;
   const brim = Math.max(3, Number(cfg.prime_tower_brim_width) || 0);
-  const towers = plates.map((p) =>
+  const towers = byPlate(plates).map((p) =>
     new Set(p.entries.map((e) => e.color.toUpperCase())).size > 1 ? placeTower(p, bed, width, brim, excludeBox(cfg)) : null
   );
   const defX = Number((cfg.wipe_tower_x as string[] | undefined)?.[0] ?? 15);
@@ -600,6 +450,9 @@ export type ExtraPlate = PlatePart & {
   opening?: [number, number];
 };
 
+/** A puzzle piece: `parts` in millimetres, Z up, placed on a plate whose middle is 0,0. */
+export type LaidOutPiece = { name: string; plate: number; parts: PlatePart[] };
+
 /**
  * Bambu Studio lays plates out in a grid one bed width plus a fifth apart;
  * plates are filled left to right, ⌈√count⌉ to a row.
@@ -615,37 +468,52 @@ const plateOrigin = (i: number, count: number, bed: [number, number]): [number, 
  */
 export async function exportTo3MF(
   root: THREE.Object3D,
-  opts: { printerId?: string; profile?: BambuProfile; extra?: ExtraPlate[]; frameOnly?: ExtraPlate } = {}
+  opts: { printerId?: string; profile?: BambuProfile; extra?: ExtraPlate[]; frameOnly?: ExtraPlate; pieces?: LaidOutPiece[] } = {}
 ): Promise<Blob> {
   const profile = opts.profile ?? (await loadBambuProfile(opts.printerId ?? "a1"));
   const bed = profileBed(profile);
   const plates: PlateObject[] = [];
-  // frameOnly: a file holding just that object, on plate 1.
-  if (!opts.frameOnly) {
-    const entries = collectTransformedMeshes(root, [bed[0] / 2, bed[1] / 2]);
-    if (entries.length === 0) {
-      throw new Error("No visible meshes found to export.");
-    }
-    plates.push({ name: "FrameCity Model", entries, origin: [0, 0] });
-  }
-
   const extra = opts.frameOnly ? [opts.frameOnly] : opts.extra ?? [];
-  const first = plates.length;
-  extra.forEach((x, i) => {
-    const [ox, oy] = plateOrigin(first + i, first + extra.length, bed);
-    const entries = [x, ...(x.parts ?? [])].map((part) => {
+  const place = (parts: PlatePart[], [ox, oy]: [number, number]): MeshEntry[] =>
+    parts.map((part) => {
       const g = part.geometry.clone().translate(ox + bed[0] / 2, oy + bed[1] / 2, 0);
       const welded = cleanAndWeldGeometry(g, false, 1e-3);
       if (welded !== g) g.dispose();
       return { geometry: welded, color: part.color, name: part.name };
     });
-    plates.push({ name: x.name, entries, origin: [ox, oy], opening: x.opening });
+  let first = 0;
+  if (opts.pieces) {
+    // The model cut into a puzzle: every piece its own object, several to a plate.
+    first = Math.max(...opts.pieces.map((p) => p.plate)) + 1;
+    for (const p of opts.pieces) {
+      const origin = plateOrigin(p.plate, first + extra.length, bed);
+      // Already clean solids: only moved, never re-welded.
+      const entries = p.parts.map((part) => ({
+        geometry: part.geometry.clone().translate(origin[0] + bed[0] / 2, origin[1] + bed[1] / 2, 0),
+        color: part.color,
+        name: part.name,
+      }));
+      plates.push({ name: p.name, plate: p.plate, entries, origin });
+    }
+  } else if (!opts.frameOnly) {
+    // frameOnly: a file holding just that object, on plate 1.
+    const entries = collectTransformedMeshes(root, [bed[0] / 2, bed[1] / 2]);
+    if (entries.length === 0) {
+      throw new Error("No visible meshes found to export.");
+    }
+    plates.push({ name: "FrameCity Model", plate: 0, entries, origin: [0, 0] });
+    first = 1;
+  }
+
+  extra.forEach((x, i) => {
+    const origin = plateOrigin(first + i, first + extra.length, bed);
+    plates.push({ name: x.name, plate: first + i, entries: place([x, ...(x.parts ?? [])], origin), origin, opening: x.opening });
   });
 
   plates.forEach((p) => p.entries.forEach((e) => e.geometry.computeBoundingBox()));
   // Slide objects out of the printer's no-print corner when the bed has room.
   const exclude = excludeBox(profile.config);
-  if (exclude) plates.forEach((p) => clearExclusion(p, bed, exclude));
+  if (exclude) byPlate(plates).forEach((p) => clearExclusion(p, bed, exclude));
   const { modelXML, settingsXML, projectJSON } = buildBambuProject(plates, profile, bed);
   const zipData = zipSync({
     "[Content_Types].xml": strToU8(CONTENT_TYPES_XML),

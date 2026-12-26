@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame, useLoader, useThree } from "@react-three/fiber";
 import {
   OrbitControls,
@@ -27,8 +27,12 @@ import {
   type BuildingLayer,
 } from "./buildingEditor";
 import { MINOR_ROAD_KINDS } from "@/lib/explore/roads";
+import { markerFootprint } from "@/lib/markers";
+import { clearUnder } from "./clearing";
+import { MarkerLayer, type MarkerEditor } from "./MarkerLayer";
+import { PuzzleLayer, type PuzzleView } from "./PuzzleLayer";
 import type { ModelFile } from "@/lib/types";
-import { CompassScale, formatDistance, formatPrint, niceScale } from "@/components/ui/CompassScale";
+import { ScaleBar, formatDistance, formatPrint, niceScale } from "@/components/ui/ScaleBar";
 
 export type GizmoMode = "translate" | "rotate" | "scale";
 
@@ -195,9 +199,15 @@ function CityAssembly({
   mode,
   controls,
   buildings,
+  markers,
+  hidden,
   onTarget,
   onTransform,
 }: {
+  /** Shapes standing on the model. */
+  markers?: MarkerEditor;
+  /** The model's puzzle pieces are shown in its place. It stays in the scene: they are cut from it. */
+  hidden?: boolean;
   files: ModelFile[];
   mode: GizmoMode | null;
   controls: CityControls;
@@ -402,6 +412,20 @@ function CityAssembly({
     layerInfo,
   ]);
 
+  // The land shapes make room on: which ones, and where (settles a moment after a slider or resize).
+  const clearing = (markers?.items ?? []).filter((m) => m.clear);
+  const wanted = clearing.map((m) => [m.id, m.kind, m.svg?.length ?? 0, m.x, m.z, m.size, m.rotation].join(",")).join("|");
+  const [scaleTick, setScaleTick] = useState(0);
+  const [clearKey, setClearKey] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setClearKey(wanted && `${wanted}#${scaleTick}`), 120);
+    return () => clearTimeout(t);
+  }, [wanted, scaleTick]);
+  const clearNow = useRef(clearing);
+  useEffect(() => {
+    clearNow.current = clearing;
+  });
+  const onScale = useCallback(() => setScaleTick((n) => n + 1), []);
 
   // Apply the Manipulate City controls, non-destructively.
   useEffect(() => {
@@ -627,6 +651,7 @@ function CityAssembly({
     upAxis,
     terrainBottomAtRest,
     controls,
+    clearKey, // puts back what a moved shape had cleared
   ]);
 
   // Pro building editor: lift the selected / edited buildings out of their
@@ -660,7 +685,27 @@ function CityAssembly({
         outline(part, sel.has(id));
       }
     }
-  }, [buildingLayers, groundAt, controls, selectedKey, edits]);
+  }, [buildingLayers, groundAt, controls, selectedKey, edits, clearKey]);
+
+  // Shapes: buildings and trees under them make way. Last, on top of everything above.
+  useEffect(() => {
+    const target = object.parent?.parent;
+    if (!target) return;
+    const rings = (clearKey ? clearNow.current : [])
+      .flatMap((m) => markerFootprint(m, target.scale.x, target.scale.z, MM))
+      .map((r) => r.map(([x, z]): [number, number] => [x / scale + center.x, z / scale + center.z]));
+    clearUnder(object, buildingLayers, rings);
+  }, [object, buildingLayers, scale, center, groundAt, controls, selectedKey, edits, clearKey]);
+
+  /** Ground height in the transform group's space, for the shapes. */
+  const land = useCallback(
+    (x: number, z: number) => {
+      const y = groundAt(x / scale + center.x, z / scale + center.z);
+      return y === null ? null : (y - lowestY) * scale;
+    },
+    [groundAt, scale, center, lowestY]
+  );
+  const surfaceKey = useMemo(() => ({ controls, edits, clearKey }), [controls, edits, clearKey]);
 
   // Click to select (Shift / Ctrl adds), drag a selected building to move it.
   // Listens on the window in the capture phase: the canvas's wrapper (where
@@ -814,6 +859,7 @@ function CityAssembly({
   }, [editing, buildingLayers, groundAt, gl, camera, orbit, object]);
 
   return (
+    <group visible={!hidden}>
     <TransformTarget
       mode={mode}
       position={[0, 0, 0]}
@@ -826,7 +872,11 @@ function CityAssembly({
       >
         <primitive object={object} />
       </group>
+      {markers && markers.items.length > 0 && (
+        <MarkerLayer editor={markers} surface={object} surfaceKey={surfaceKey} land={land} onScale={onScale} />
+      )}
     </TransformTarget>
+    </group>
   );
 }
 
@@ -883,139 +933,48 @@ function LoadingOverlay() {
   );
 }
 
-/** What the compass needs to know about the model. */
-export type SceneCompass = {
-  /** The map frame's rotation (deg clockwise from north): the model was built turned back by it. */
-  north: number;
+/** What the scale bar needs to know about the model. */
+export type SceneScale = {
   /** Real metres per printed millimetre at the model's built size (unknown for non-map models). */
   metersPerMm?: number;
-  /** The model object, for any turn or scale the user gave it in the Studio. */
+  /** The model object, for any scale the user gave it in the Studio. */
   getModel: () => THREE.Object3D | null;
 };
 
-type CompassReading = { heading: number; unitsPerPx: number; real: boolean; mmPerPx: number };
+type ScaleReading = { unitsPerPx: number; real: boolean; mmPerPx: number };
 
 /** Hands readings from the render loop to the overlay without re-rendering the scene. */
-function compassBus() {
-  return {
-    listen: null as ((r: CompassReading) => void) | null,
-    /** Set by the probe: turns the camera so north is up. */
-    reset: null as (() => void) | null,
-  };
-}
-type CompassBus = ReturnType<typeof compassBus>;
+const scaleBus = () => ({ listen: null as ((r: ScaleReading) => void) | null });
+type ScaleBus = ReturnType<typeof scaleBus>;
 
-/**
- * Inside the Canvas: each frame, works out where real north points on screen
- * (the model's north projected through the camera, so orbiting turns the
- * needle) and how many metres one screen pixel covers at the orbit target.
- */
-function CompassProbe({ compass, bus }: { compass: SceneCompass; bus: CompassBus }) {
+/** Inside the Canvas: works out each frame how many metres one screen pixel covers at the orbit target. */
+function ScaleProbe({ scale, bus }: { scale: SceneScale; bus: ScaleBus }) {
   const { camera, size, controls } = useThree();
-  const last = useRef<CompassReading | null>(null);
-  const spin = useRef<{ from: number; to: number; t0: number } | null>(null);
-  const v = useMemo(() => ({ a: new THREE.Vector3(), b: new THREE.Vector3(), n: new THREE.Vector3(), q: new THREE.Quaternion() }), []);
-
-  const northWorld = () => {
-    // Built model: north is -Z turned by the frame's rotation (see buildModel).
-    const r = (compass.north * Math.PI) / 180;
-    v.n.set(-Math.sin(r), 0, -Math.cos(r));
-    const model = compass.getModel();
-    if (model) v.n.applyQuaternion(model.getWorldQuaternion(v.q));
-    v.n.y = 0;
-    return v.n.lengthSq() > 1e-9 ? v.n.normalize() : v.n.set(0, 0, -1);
-  };
-
-  useEffect(() => {
-    bus.reset = () => {
-      const target = (controls as unknown as { target?: THREE.Vector3 } | null)?.target;
-      if (!target) return;
-      const n = northWorld();
-      // Camera on the south side of the target, looking north.
-      const off = camera.position.clone().sub(target);
-      const from = Math.atan2(off.x, off.z);
-      const to = Math.atan2(-n.x, -n.z);
-      let d = to - from;
-      d = Math.atan2(Math.sin(d), Math.cos(d));
-      spin.current = { from, to: from + d, t0: performance.now() };
-    };
-    return () => {
-      bus.reset = null;
-    };
-    // northWorld reads the latest props through compass/getModel.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bus, camera, controls, compass]);
+  const last = useRef<ScaleReading | null>(null);
+  const v = useMemo(() => new THREE.Vector3(), []);
 
   useFrame(() => {
-    const ctl = controls as unknown as { target?: THREE.Vector3; update?: () => void } | null;
-    const target = ctl?.target;
+    const target = (controls as unknown as { target?: THREE.Vector3 } | null)?.target;
     if (!target) return;
-
-    if (spin.current) {
-      const { from, to, t0 } = spin.current;
-      const k = Math.min(1, (performance.now() - t0) / 450);
-      const e = 1 - (1 - k) ** 3;
-      const off = camera.position.clone().sub(target);
-      const h = Math.hypot(off.x, off.z);
-      const ang = from + (to - from) * e;
-      camera.position.set(target.x + Math.sin(ang) * h, camera.position.y, target.z + Math.cos(ang) * h);
-      camera.lookAt(target);
-      ctl.update?.();
-      if (k >= 1) spin.current = null;
-    }
-
-    const n = northWorld();
-    v.a.copy(target).project(camera);
-    v.b.copy(target).addScaledVector(n, 0.5).project(camera);
-    const dx = (v.b.x - v.a.x) * size.width;
-    const dy = (v.b.y - v.a.y) * size.height;
-    const heading = Math.hypot(dx, dy) < 1e-6 ? 0 : (Math.atan2(dx, dy) * 180) / Math.PI;
-
     const dist = camera.position.distanceTo(target);
     const fov = (camera as THREE.PerspectiveCamera).fov ?? 40;
     const worldPerPx = (2 * dist * Math.tan((fov * Math.PI) / 360)) / size.height;
     const mmPerPx = worldPerPx / MM;
-    const scale = compass.getModel()?.getWorldScale(v.a).x ?? 1;
-    const real = !!compass.metersPerMm;
-    const unitsPerPx = real ? (mmPerPx * compass.metersPerMm!) / (scale || 1) : mmPerPx;
+    const size1 = scale.getModel()?.getWorldScale(v).x ?? 1;
+    const real = !!scale.metersPerMm;
+    const unitsPerPx = real ? (mmPerPx * scale.metersPerMm!) / (size1 || 1) : mmPerPx;
 
     const p = last.current;
-    if (
-      !p ||
-      Math.abs(p.heading - heading) > 0.3 ||
-      Math.abs(p.unitsPerPx - unitsPerPx) / unitsPerPx > 0.004 ||
-      p.real !== real
-    ) {
-      last.current = { heading, unitsPerPx, real, mmPerPx };
+    if (!p || Math.abs(p.unitsPerPx - unitsPerPx) / unitsPerPx > 0.004 || p.real !== real) {
+      last.current = { unitsPerPx, real, mmPerPx };
       bus.listen?.(last.current);
     }
   });
   return null;
 }
 
-/** The overlay (top right of the viewport), fed by CompassProbe. */
-function StudioCompass({ bus }: { bus: CompassBus }) {
-  const [r, setR] = useState<CompassReading | null>(null);
-  useEffect(() => {
-    bus.listen = setR;
-    return () => {
-      bus.listen = null;
-    };
-  }, [bus]);
-  if (!r) return null;
-  const { value, px } = niceScale(r.unitsPerPx, 100);
-  const printMm = (value / r.unitsPerPx) * r.mmPerPx;
-  return (
-    <CompassScale
-      heading={r.heading}
-      label={r.real ? formatDistance(value) : formatPrint(value)}
-      px={px}
-      sub={r.real ? `${formatPrint(printMm)} on the print` : undefined}
-      onReset={() => bus.reset?.()}
-      className="pointer-events-auto absolute right-4 top-4 z-10 hidden md:flex"
-    />
-  );
-}
+/** The overlay (top right of the viewport), fed by ScaleProbe. */
+
 
 function StudioCameraControls() {
   return (
@@ -1040,12 +999,17 @@ export default function StudioScene({
   files,
   cityControls,
   buildings,
+  markers,
+  puzzle,
   onTarget,
   onTransform,
   frame,
-  compass,
+  scale,
 }: {
-  compass?: SceneCompass;
+  markers?: MarkerEditor;
+  /** The model cut into pieces, shown instead of the model. */
+  puzzle?: PuzzleView | null;
+  scale?: SceneScale;
   frame?: SceneFrame | null;
   buildings?: BuildingEditor;
   bedW: number;
@@ -1059,7 +1023,7 @@ export default function StudioScene({
   onTransform: (o: THREE.Object3D) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const bus = useMemo(compassBus, []);
+  const bus = useMemo(scaleBus, []);
   return (
     <div className="relative h-full w-full">
     <Canvas
@@ -1106,6 +1070,8 @@ export default function StudioScene({
             mode={mode}
             controls={cityControls}
             buildings={buildings}
+            markers={markers}
+            hidden={!!puzzle}
             onTarget={onTarget}
             onTransform={onTransform}
           />
@@ -1114,11 +1080,12 @@ export default function StudioScene({
         <PlaceholderTile mode={mode} onTarget={onTarget} onTransform={onTransform} />
       )}
 
+      {puzzle && <PuzzleLayer view={puzzle} />}
+
       <StudioCameraControls />
-      {compass && <CompassProbe compass={compass} bus={bus} />}
+      {scale && <ScaleProbe scale={scale} bus={bus} />}
     </Canvas>
     {busy && <LoadingOverlay />}
-    {compass && <StudioCompass bus={bus} />}
     </div>
   );
 }

@@ -228,28 +228,51 @@ export function layerColor(c: CityControls, layerName: string, colorHint?: strin
 }
 
 /**
- * Ground height under a point, in the model's own space (Y up). Uses a probe
- * that shares the terrain's geometry, so the model's placement in the scene
- * doesn't matter.
+ * Ground height under a point, in the model's own space (Y up); null off the
+ * land. The terrain's triangles are sorted into a grid once, so a lookup only
+ * tests the few near the point — a drag asks for many spots every frame.
  */
 export function groundSampler(terrain: THREE.Mesh | null) {
   if (!terrain) return () => null as number | null;
-  const probe = new THREE.Mesh(terrain.geometry);
-  const ray = new THREE.Raycaster();
-  const down = new THREE.Vector3(0, -1, 0);
-  const from = new THREE.Vector3();
-  const cache = new Map<string, number | null>();
+  const N = 160;
+  let bins: number[][] | null = null;
+  let x0 = 0, z0 = 0, cx = 1, cz = 1;
+  const build = () => {
+    const g = terrain.geometry;
+    const pos = g.attributes.position.array as ArrayLike<number>;
+    const idx = g.index?.array;
+    const n = idx ? idx.length : pos.length / 3;
+    g.computeBoundingBox();
+    const box = g.boundingBox!;
+    x0 = box.min.x;
+    z0 = box.min.z;
+    cx = (box.max.x - x0) / N || 1;
+    cz = (box.max.z - z0) / N || 1;
+    bins = Array.from({ length: N * N }, () => []);
+    const bin = (v: number, o: number, c: number) => Math.max(0, Math.min(N - 1, Math.floor((v - o) / c)));
+    for (let t = 0; t < n; t += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => (idx ? idx[t + k] : t + k) * 3);
+      const ax = pos[a], az = pos[a + 2], bx = pos[b], bz = pos[b + 2], ex = pos[c], ez = pos[c + 2];
+      // Seen from above, only faces that look up count (not the walls or the base).
+      if ((bz - az) * (ex - ax) - (bx - ax) * (ez - az) <= 1e-9) continue;
+      for (let j = bin(Math.min(az, bz, ez), z0, cz); j <= bin(Math.max(az, bz, ez), z0, cz); j++)
+        for (let i = bin(Math.min(ax, bx, ex), x0, cx); i <= bin(Math.max(ax, bx, ex), x0, cx); i++) bins[j * N + i].push(a, b, c);
+    }
+  };
   return (x: number, z: number): number | null => {
-    const key = `${Math.round(x * 100)}:${Math.round(z * 100)}`;
-    if (cache.has(key)) return cache.get(key)!;
-    if (!terrain.geometry.boundingBox) terrain.geometry.computeBoundingBox();
-    from.set(x, terrain.geometry.boundingBox!.max.y + 10, z);
-    ray.set(from, down);
-    const hit = ray.intersectObject(probe, false)[0];
-    const y = hit ? hit.point.y : null;
-    if (cache.size > 20000) cache.clear(); // a long drag samples many spots
-    cache.set(key, y);
-    return y;
+    if (!bins) build();
+    const i = Math.floor((x - x0) / cx), j = Math.floor((z - z0) / cz);
+    if (i < 0 || j < 0 || i > N || j > N) return null;
+    const list = bins![Math.min(N - 1, j) * N + Math.min(N - 1, i)];
+    const pos = terrain.geometry.attributes.position.array as ArrayLike<number>;
+    for (let k = 0; k < list.length; k += 3) {
+      const a = list[k], b = list[k + 1], c = list[k + 2];
+      const d = (pos[b + 2] - pos[c + 2]) * (pos[a] - pos[c]) + (pos[c] - pos[b]) * (pos[a + 2] - pos[c + 2]);
+      const u = ((pos[b + 2] - pos[c + 2]) * (x - pos[c]) + (pos[c] - pos[b]) * (z - pos[c + 2])) / d;
+      const v = ((pos[c + 2] - pos[a + 2]) * (x - pos[c]) + (pos[a] - pos[c]) * (z - pos[c + 2])) / d;
+      if (u >= -1e-6 && v >= -1e-6 && u + v <= 1 + 1e-6) return u * pos[a + 1] + v * pos[b + 1] + (1 - u - v) * pos[c + 1];
+    }
+    return null;
   };
 }
 

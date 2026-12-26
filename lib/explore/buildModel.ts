@@ -22,11 +22,12 @@ import {
   type FrameShape,
   type Vec2,
 } from "./geo";
-import type { Area, OsmBuilding, OsmData, Roof, RoofShape } from "./osm";
+import type { Area, OsmBuilding, OsmData, OsmRoad, Roof, RoofShape } from "./osm";
 import type { HeightSampler } from "./elevation";
 import type { MeshBuilding } from "./lod2";
 import type { TreeTemplate } from "./trees";
 import { ROAD_KINDS, roadPartKey } from "./roads";
+import { deckHeight, planDecks, toSegment, type Deck } from "./bridges";
 import polygonClipping, { type Pair } from "polygon-clipping";
 import * as ClipperLib from "clipper-lib";
 const { intersection } = polygonClipping;
@@ -323,21 +324,6 @@ function triangulate(ring: Vec2[]): Vec2[][] {
 
 /* ── Draped slabs: grass, water areas ────────────────────────────────── */
 
-function subdivide(a: Vec2, b: Vec2, c: Vec2, maxEdge: number, out: Vec2[][], depth = 0) {
-  const d2 = (p: Vec2, q: Vec2) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
-  const longest = Math.max(d2(a, b), d2(b, c), d2(c, a));
-  if (depth >= 7 || longest <= maxEdge * maxEdge) {
-    out.push([a, b, c]);
-    return;
-  }
-  const mid = (p: Vec2, q: Vec2): Vec2 => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
-  const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
-  subdivide(a, ab, ca, maxEdge, out, depth + 1);
-  subdivide(ab, b, bc, maxEdge, out, depth + 1);
-  subdivide(ca, bc, c, maxEdge, out, depth + 1);
-  subdivide(ab, bc, ca, maxEdge, out, depth + 1);
-}
-
 function drapedArea(m: TriMesh, area: Area, ctx: Ctx, topOff: number, botOff: number) {
   const { H } = ctx;
   const maxEdge = ctx.drape;
@@ -347,7 +333,7 @@ function drapedArea(m: TriMesh, area: Area, ctx: Ctx, topOff: number, botOff: nu
   const faces = THREE.ShapeUtils.triangulateShape(contour, holes);
 
   const tris: Vec2[][] = [];
-  for (const [i, j, k] of faces) subdivide(all[i], all[j], all[k], maxEdge, tris);
+  for (const [i, j, k] of faces) refine(all[i], all[j], all[k], maxEdge, tris);
   const at = (p: Vec2, off: number) => P(p[0], p[1], H(p[0], p[1]) + off);
   for (const [a, b, c] of tris) {
     m.tri(at(a, topOff), at(b, topOff), at(c, topOff), UP);
@@ -357,7 +343,7 @@ function drapedArea(m: TriMesh, area: Area, ctx: Ctx, topOff: number, botOff: nu
   // Outer ring is CCW and holes are CW, so the right-hand normal always
   // points away from the slab's material.
   for (const ring of [area.outer, ...area.holes]) {
-    const pts = densify(ring, maxEdge, true);
+    const pts = refineRing(ring, maxEdge); // same corners as the surface, so no cracks
     for (let k = 0; k < pts.length; k++) {
       const a = pts[k];
       const c = pts[(k + 1) % pts.length];
@@ -468,6 +454,128 @@ function outlineToAreas(subject: ClipperLib.Paths, ctx: Ctx, minArea: number, mi
 /** Strokes, merges and cuts `src` to the frame (see outlineToAreas). */
 function mergeToFrame(src: Outline, ctx: Ctx, minArea: number): Area[] {
   return outlineToAreas(strokeOutline(src, ctx), ctx, minArea);
+}
+
+/* ── Bridges ─────────────────────────────────────────────────────────── */
+
+/** Splits triangles until no edge is longer than `max`. Each edge is judged on
+ *  its own, so neighbours always split a shared edge the same way (no cracks). */
+function refine(a: Vec2, b: Vec2, c: Vec2, max: number, out: Vec2[][], depth = 0): void {
+  const long = (p: Vec2, q: Vec2) => Math.hypot(p[0] - q[0], p[1] - q[1]) > max;
+  const mid = (p: Vec2, q: Vec2): Vec2 => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+  const ab = long(a, b), bc = long(b, c), ca = long(c, a);
+  const n = +ab + +bc + +ca;
+  const go = (p: Vec2, q: Vec2, r: Vec2): void => refine(p, q, r, max, out, depth + 1);
+  if (!n || depth > 14) return void out.push([a, b, c]);
+  if (n === 3) {
+    const x = mid(a, b), y = mid(b, c), z = mid(c, a);
+    go(a, x, z), go(x, b, y), go(z, y, c), go(x, y, z);
+  } else if (n === 1) {
+    if (ab) go(a, mid(a, b), c), go(mid(a, b), b, c);
+    else if (bc) go(b, mid(b, c), a), go(mid(b, c), c, a);
+    else go(c, mid(c, a), b), go(mid(c, a), a, b);
+  } else {
+    // Two long edges meet at p; turn the triangle so they are p–q and p–r.
+    const [p, q, r] = !bc ? [a, b, c] : !ca ? [b, c, a] : [c, a, b];
+    const x = mid(p, q), y = mid(p, r);
+    go(p, x, y), go(x, q, y), go(q, r, y);
+  }
+}
+
+/** The same splitting, for a closed outline. */
+function refineRing(ring: Vec2[], max: number): Vec2[] {
+  const out: Vec2[] = [];
+  const add = (a: Vec2, b: Vec2, depth: number) => {
+    if (depth > 14 || Math.hypot(a[0] - b[0], a[1] - b[1]) <= max) return void out.push(a);
+    const m: Vec2 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    add(a, m, depth + 1);
+    add(m, b, depth + 1);
+  };
+  ring.forEach((p, k) => add(p, ring[(k + 1) % ring.length], 0));
+  return out;
+}
+
+/**
+ * Bridge decks of one road kind: a slab at the deck's own height, solid down to
+ * the ground where it is low (the ramps) and open underneath where it is high,
+ * standing on piers close enough together to print without supports.
+ */
+function buildDecks(m: TriMesh, decks: Deck[], areas: Area[], ground: OsmRoad[], ctx: Ctx) {
+  const { H, mpm } = ctx;
+  const deck = deckHeight(decks, mpm);
+  const thick = 0.5 * mpm;
+  const open = (p: Vec2) => deck(p) - thick - H(p[0], p[1]) >= 0.6 * mpm;
+  const top = (p: Vec2) => P(p[0], p[1], deck(p) + thick);
+  const bottom = (p: Vec2) => P(p[0], p[1], open(p) ? deck(p) - thick : H(p[0], p[1]) - 0.4 * mpm);
+  // "Road thickness" grows the road surface only; the bridge keeps its height.
+  m.anchor = (v) => [v[0], Math.min(v[1], deck([v[0], -v[2]])), v[2]];
+
+  const max = 2 * mpm;
+  for (const area of areas) {
+    const all = [...area.outer, ...area.holes.flat()];
+    const tris: Vec2[][] = [];
+    for (const [i, j, k] of triangulateArea(area)) refine(all[i], all[j], all[k], max, tris);
+    for (const [a, b, c] of tris) {
+      m.tri(top(a), top(b), top(c), UP);
+      m.tri(bottom(a), bottom(b), bottom(c), DOWN);
+    }
+    for (const ring of [area.outer, ...area.holes]) {
+      const pts = refineRing(ring, max);
+      pts.forEach((a, k) => {
+        const c = pts[(k + 1) % pts.length];
+        m.quad(bottom(a), bottom(c), top(c), top(a), dir2(c[1] - a[1], -(c[0] - a[0])));
+      });
+    }
+  }
+
+  // Piers, every 5 mm in print, kept off the roads that pass underneath.
+  const every = 5 * mpm;
+  const blocked = (p: Vec2, r: number) =>
+    ground.some(({ line, width }) => {
+      const reach = Math.max(width, 0.7 * mpm) / 2 + r;
+      for (let i = 1; i < line.length; i++) {
+        const a = line[i - 1], b = line[i];
+        if (Math.min(a[0], b[0]) - reach > p[0] || Math.max(a[0], b[0]) + reach < p[0]) continue;
+        if (Math.min(a[1], b[1]) - reach > p[1] || Math.max(a[1], b[1]) + reach < p[1]) continue;
+        if (toSegment(p, a, b).d < reach) return true;
+      }
+      return false;
+    });
+  for (const d of decks) {
+    const width = Math.max(d.width, 0.7 * mpm);
+    const hw = Math.max(0.35 * width, 0.3 * mpm), hl = 0.4 * mpm;
+    const len = d.segments.reduce((s, g) => s + Math.hypot(g.b[0] - g.a[0], g.b[1] - g.a[1]), 0);
+    const at = (s: number) => {
+      for (const g of d.segments) {
+        const L = Math.hypot(g.b[0] - g.a[0], g.b[1] - g.a[1]);
+        if (s <= L || g === d.segments[d.segments.length - 1]) {
+          const t = L ? Math.min(1, s / L) : 0;
+          return {
+            p: [g.a[0] + (g.b[0] - g.a[0]) * t, g.a[1] + (g.b[1] - g.a[1]) * t] as Vec2,
+            u: (L ? [(g.b[0] - g.a[0]) / L, (g.b[1] - g.a[1]) / L] : [1, 0]) as Vec2,
+          };
+        }
+        s -= L;
+      }
+      return null;
+    };
+    const n = Math.round(len / every);
+    for (let k = 0; k < n; k++) {
+      const s0 = ((k + 0.5) * len) / n;
+      for (const shift of [0, 1, -1, 2, -2]) {
+        const spot = at(Math.max(0, Math.min(len, s0 + shift * mpm)));
+        if (!spot || !open(spot.p)) break;
+        if (blocked(spot.p, hl + 0.2 * mpm)) continue;
+        const { p, u } = spot;
+        const corner = (x: number, y: number): Vec2 => [p[0] + u[0] * x - u[1] * y, p[1] + u[1] * x + u[0] * y];
+        const ring = [corner(-hl, -hw), corner(hl, -hw), corner(hl, hw), corner(-hl, hw)];
+        if (!ring.every((c) => insideFrame(c, ctx.clip))) break;
+        const foot = Math.min(...ring.map((c) => H(c[0], c[1]))) - 0.4 * mpm;
+        prism(m, { outer: ring, holes: [] }, foot, deck(p) - 0.1 * mpm);
+        break;
+      }
+    }
+  }
 }
 
 /* ── Buildings ───────────────────────────────────────────────────────── */
@@ -1120,16 +1228,30 @@ export async function buildExploreModel(
   // before it: junctions stay clean, and hiding footpaths never leaves a hole
   // in a main road.
   const taken: ClipperLib.Paths = [];
+  // Bridges are left out of that: they pass over the other roads, so neither
+  // cuts the other. Only bridges on the same level share out their area.
+  const decks = planDecks(data.roads, ctx.H, mpm, ctx.clip);
+  const groundRoads = data.roads.filter((r) => !r.bridge);
+  const takenDecks = new Map<number, ClipperLib.Paths>();
   for (const kind of ROAD_KINDS) {
-    const lines = data.roads
+    const lines = groundRoads
       .filter((r) => (r.kind ?? "local") === kind.key)
       .map((r) => ({ line: r.line, width: Math.max(r.width, minRoad) }));
-    if (!lines.length) continue;
-    const stroked = strokeOutline({ lines, areas: [] }, ctx);
     const m = new TriMesh();
-    m.anchor = (v) => [v[0], ctx.H(v[0], -v[2]), v[2]];
-    for (const a of outlineToAreas(stroked, ctx, speck, taken)) drapedArea(m, a, ctx, 0.45 * mpm, -0.4 * mpm);
-    taken.push(...stroked);
+    if (lines.length) {
+      const stroked = strokeOutline({ lines, areas: [] }, ctx);
+      m.anchor = (v) => [v[0], ctx.H(v[0], -v[2]), v[2]];
+      for (const a of outlineToAreas(stroked, ctx, speck, taken)) drapedArea(m, a, ctx, 0.45 * mpm, -0.4 * mpm);
+      taken.push(...stroked);
+    }
+    const mine = decks.filter((d) => d.kind === kind.key);
+    for (const layer of new Set(mine.map((d) => d.layer))) {
+      const level = mine.filter((d) => d.layer === layer);
+      const stroked = strokeOutline({ lines: level.map((d) => ({ line: d.line, width: Math.max(d.width, minRoad) })), areas: [] }, ctx);
+      const used = takenDecks.get(layer) ?? [];
+      buildDecks(m, level, outlineToAreas(stroked, ctx, speck, used), groundRoads, ctx);
+      takenDecks.set(layer, [...used, ...stroked]);
+    }
     layers.push({ key: "roads", geom: m.geometry(), part: { key: roadPartKey(kind.key), label: kind.label } });
   }
 

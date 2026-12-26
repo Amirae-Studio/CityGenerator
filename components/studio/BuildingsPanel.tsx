@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Crown, Move, MousePointerClick, RotateCcw, Trash2 } from "lucide-react";
 import { FILAMENT_LINES, BUILDING_EDIT_DEFAULT, type BuildingEdit, type BuildingEdits } from "@/lib/studio";
 import type { Pro } from "@/lib/makerlab/usePro";
@@ -45,7 +46,23 @@ export function BuildingsPanel({
   /** Brings every removed building back. */
   onRestoreRemoved: () => void;
 }) {
-  if (!pro.owned) return <ProPitch pro={pro} note={note} onTry={() => onEditing(true)} />;
+  if (!pro.owned)
+    return (
+      <ProPitch
+        pro={pro}
+        note={note}
+        onTry={() => onEditing(true)}
+        art={<BuildingsArt />}
+        title="Make the city yours"
+        points={[
+          "Pick any building — or several at once",
+          "Make it bigger, smaller or taller",
+          "Give it its own filament colour",
+          "Drag it to a new spot on the map",
+          "Remove the ones you don't want",
+        ]}
+      />
+    );
 
   const first = selected.length ? { ...BUILDING_EDIT_DEFAULT, ...edits[selected[0]] } : BUILDING_EDIT_DEFAULT;
   const editedCount = Object.keys(edits).length;
@@ -184,15 +201,29 @@ export function BuildingsPanel({
   );
 }
 
-/** What non-Pro users see in place of the editor. */
-function ProPitch({ pro, note, onTry }: { pro: Pro; note: string | null; onTry: () => void }) {
+/** What non-Pro users see in place of a Pro tool. */
+export function ProPitch({
+  pro,
+  note,
+  onTry,
+  title,
+  points,
+  art,
+}: {
+  pro: Pro;
+  note: string | null;
+  onTry: () => void;
+  title: string;
+  points: string[];
+  art?: ReactNode;
+}) {
   return (
     <div className="flex flex-col gap-4">
       <div className="overflow-hidden rounded-2xl border border-cream/[0.12] bg-cream/[0.03]">
-        <BuildingsArt />
+        {art}
         <div className="flex flex-col gap-3 p-4">
           <div className="flex items-center gap-2">
-            <span className="text-[15px] font-medium">Make the city yours</span>
+            <span className="text-[15px] font-medium">{title}</span>
             <span
               className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider"
               style={{ background: "rgba(229, 178, 41, 0.16)", color: "#a87b06" }}
@@ -202,11 +233,9 @@ function ProPitch({ pro, note, onTry }: { pro: Pro; note: string | null; onTry: 
             </span>
           </div>
           <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-[12px] leading-snug text-cream/70">
-            <li>• Pick any building — or several at once</li>
-            <li>• Make it bigger, smaller or taller</li>
-            <li>• Give it its own filament colour</li>
-            <li>• Drag it to a new spot on the map</li>
-            <li>• Remove the ones you don't want</li>
+            {points.map((p) => (
+              <li key={p}>• {p}</li>
+            ))}
           </ul>
           {pro.available ? (
             <button

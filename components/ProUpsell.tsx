@@ -6,6 +6,8 @@ import { usePro, type Pro } from "@/lib/makerlab/usePro";
 /** Everything City Generator Pro adds — one list for the modal and the card. */
 export const PRO_FEATURES: { title: string; detail: string }[] = [
   { title: "Edit buildings", detail: "Pick any buildings — resize, colour, move or remove them" },
+  { title: "Shapes & SVG", detail: "Hearts, stars, pins or your own logo, standing on the map" },
+  { title: "Jigsaw puzzle", detail: "Cut the city into interlocking pieces — choose rows and columns" },
   { title: "Areas up to 5 km", detail: "Print a whole district — free areas go up to 2 km" },
   { title: "8 more frame looks", detail: "Botanical, Ocean, Hive, Loft, Baroque, Art Deco, Linen, Starry" },
   { title: "5 more edge shapes", detail: "Bevel, Scoop, Ogee, Bead, Tiered" },
@@ -42,7 +44,7 @@ export function ProBanner({ pro, onMore }: { pro: Pro; onMore?: () => void }) {
         {pro.price && <span className="ml-auto font-mono text-[12px] font-bold">{pro.price}</span>}
       </div>
       <p className="m-0 mt-1 text-[11.5px] leading-snug text-cream/60">
-        Edit single buildings, areas up to 5 km, 8 more looks, more edges and textures, your own SVG pattern and road tools.
+        Edit single buildings, add shapes, make a jigsaw puzzle, areas up to 5 km, 8 more looks, more edges and textures, your own SVG pattern and road tools.
       </p>
       <div className="mt-2.5 flex items-center gap-2">
         <BuyProAction pro={pro} className="flex-1" />

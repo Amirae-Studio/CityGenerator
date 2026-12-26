@@ -50,7 +50,15 @@ export type OsmBuilding = Area & {
   group?: string; // outline + parts of one building share ground and scale together
 };
 
-export type OsmRoad = { line: Vec2[]; width: number; kind?: RoadKind };
+export type OsmRoad = {
+  line: Vec2[];
+  width: number;
+  kind?: RoadKind;
+  /** On a bridge: gets a straight deck above the ground instead of following it (see bridges.ts). */
+  bridge?: boolean;
+  /** Bridges only: which level it is on (1 = plain bridge). */
+  layer?: number;
+};
 
 export type OsmData = {
   buildings: OsmBuilding[];
@@ -582,7 +590,8 @@ function parseElements(elements: OsmElement[], origin: LngLat, clip: Vec2[]): Os
       const line = elementLine(el, origin);
       if (!line) continue;
       const w = parseLength(t.width) ?? width;
-      for (const piece of clipPolyline(line, clip)) data.roads.push({ line: piece, width: w, kind: roadKind(t.highway) });
+      const bridge = !!t.bridge && t.bridge !== "no" ? { bridge: true, layer: parseLength(t.layer) ?? 1 } : null;
+      for (const piece of clipPolyline(line, clip)) data.roads.push({ line: piece, width: w, kind: roadKind(t.highway), ...bridge });
       continue;
     }
 

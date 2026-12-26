@@ -20,11 +20,27 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { BackButton } from "@/components/ui/BackButton";
 import { StepPills } from "@/components/StepPills";
 import type { ModelFile } from "@/lib/types";
-import type { BuildingEditor, GizmoMode, SceneCompass } from "./StudioScene";
-import { BuildingsPanel } from "./BuildingsPanel";
-import { exportTo3MF, collectTransformedMeshes, type ExtraPlate } from "@/lib/3mfExporter";
+import type { BuildingEditor, GizmoMode, SceneScale } from "./StudioScene";
+import { BuildingsPanel, ProPitch } from "./BuildingsPanel";
+import { ShapesPanel } from "./ShapesPanel";
+import { PuzzlePanel } from "./PuzzlePanel";
+import type { MarkerEditor } from "./MarkerLayer";
+import type { Marker } from "@/lib/markers";
+import {
+  PUZZLE_DEFAULTS,
+  disposePieces,
+  layOut,
+  snapPiece,
+  spreadOut,
+  type Offset,
+  type PuzzleOptions,
+  type PuzzlePiece,
+} from "@/lib/puzzle";
+import { cutInBackground } from "@/lib/puzzleJobs";
+import { CuttingNotice } from "./CuttingNotice";
+import { exportTo3MF, collectTransformedMeshes, type ExtraPlate, type LaidOutPiece, type MeshEntry } from "@/lib/3mfExporter";
 import Scrubber from "../ui/Scrubber";
-import { ArrowUpRight, Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Road, Ruler, Shrub, TreePine } from "lucide-react";
+import { ArrowUpRight, Building2, Eye, EyeOff, Frame, MousePointerClick, Palette, Puzzle, Road, Ruler, Shrub, TreePine } from "lucide-react";
 import { SizePanel, BED_MARGIN, type Dims, type SizeAxis } from "./SizePanel";
 import { FramePanel } from "./FramePanel";
 import { buildFrame, frameSTL, seatHeight, FRAME_DEFAULTS, type FrameBuild, type FrameOptions } from "@/lib/frame";
@@ -101,10 +117,7 @@ export function StudioConfigurator({
   outline?: [number, number][];
 }) {
   const meshRef = useRef<THREE.Object3D | null>(null);
-  const compass = useMemo<SceneCompass>(
-    () => ({ north: geo?.north ?? 0, metersPerMm: geo?.metersPerMm, getModel: () => meshRef.current }),
-    [geo?.north, geo?.metersPerMm]
-  );
+  const sceneScale = useMemo<SceneScale>(() => ({ metersPerMm: geo?.metersPerMm, getModel: () => meshRef.current }), [geo?.metersPerMm]);
   const ml = useMakerLab();
   const { mode: themeMode } = useTheme();
   const light = themeMode === "light";
@@ -134,7 +147,7 @@ export function StudioConfigurator({
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
 
   // Active dashboard tab state
-  type StudioTab = "size" | "frame" | "city" | "buildings" | "colors";
+  type StudioTab = "size" | "frame" | "city" | "buildings" | "colors" | "puzzle";
   const [activeTab, setActiveTab] = useState<StudioTab | null>("city");
 
   // Live "Manipulate city" controls
@@ -289,6 +302,68 @@ export function StudioConfigurator({
     [editBuildings, selectedBuildings, buildingEdits]
   );
 
+  /* Pro "Shapes & SVG": the other half of the Edit tab. */
+  const [editWhat, setEditWhat] = useState<"buildings" | "shapes">("buildings");
+  const [markers, setMarkers] = useState<Marker[]>([]);
+  const [selectedMarker, setSelectedMarker] = useState<string | null>(null);
+  const [shapeNote, setShapeNote] = useState<string | null>(null);
+  /** Putting a shape on the model is a Pro use: requestAccess every time. */
+  const addMarker = (m: Marker) => {
+    if (!pro.owned && !pro.available) return setShapeNote(PRO_ELSEWHERE);
+    void pro.unlock().then((ok) => {
+      if (!ok) return;
+      setMode(null); // the size gizmo would fight the drag
+      setMarkers((all) => [...all, m]);
+      setSelectedMarker(m.id);
+    });
+  };
+  const markerEditor = useMemo<MarkerEditor>(
+    () => ({
+      items: markers,
+      selected: selectedMarker,
+      interactive: activeTab === "buildings" && editWhat === "shapes",
+      onSelect: setSelectedMarker,
+      onMove: (id, x, z) => setMarkers((all) => all.map((m) => (m.id === id ? { ...m, x, z } : m))),
+    }),
+    [markers, selectedMarker, activeTab, editWhat]
+  );
+
+  /* Pro "Puzzle": the finished model cut into jigsaw pieces. */
+  const [puzzleOn, setPuzzleOn] = useState(false);
+  const [puzzleOpts, setPuzzleOpts] = useState<PuzzleOptions>(PUZZLE_DEFAULTS);
+  const [pieces, setPieces] = useState<PuzzlePiece[]>([]);
+  /** Where the pieces were moved to, mm from their place in the puzzle. */
+  const [offsets, setOffsets] = useState<Record<string, Offset>>({});
+  const [puzzleBusy, setPuzzleBusy] = useState(false);
+  /** Cutting for a download. */
+  const [exportCut, setExportCut] = useState(false);
+  /** How far the cut is, 0–100. */
+  const [puzzlePct, setPuzzlePct] = useState(0);
+  const showCut = useCallback((done: number) => setPuzzlePct(Math.round(done * 50) * 2), []);
+  /** The model as last measured for a cut: new rows or columns don't need it again. */
+  const puzzleSource = useRef<MeshEntry[] | null>(null);
+  const dropSource = () => {
+    puzzleSource.current?.forEach((e) => e.geometry.dispose());
+    puzzleSource.current = null;
+  };
+  /** The model changed since the last cut: show the model itself until it's cut again. */
+  const [puzzleStale, setPuzzleStale] = useState(true);
+  const [puzzleNote, setPuzzleNote] = useState<string | null>(null);
+  const setPuzzle = (on: boolean) => {
+    setPuzzleNote(null);
+    if (!on) return setPuzzleOn(false);
+    if (!pro.owned && !pro.available) return setPuzzleNote(PRO_ELSEWHERE);
+    void pro.unlock().then((ok) => {
+      if (!ok) return;
+      setMode(null);
+      setPuzzleOn(true);
+    });
+  };
+  const patchPuzzle = useCallback((p: Partial<PuzzleOptions>) => {
+    setPuzzleOpts((o) => ({ ...o, ...p }));
+    if (p.rows || p.cols || p.seed) setOffsets({}); // different pieces: start from the finished puzzle
+  }, []);
+
   // Leaving the tab ends editing (the selection glow shouldn't reach the export cover).
   useEffect(() => {
     if (activeTab !== "buildings") {
@@ -318,6 +393,10 @@ export function StudioConfigurator({
       setCityCtl({ ...CITY_DEFAULTS, ...initialControls });
       setBuildingEdits({});
       setSelectedBuildings([]);
+      setMarkers([]);
+      setSelectedMarker(null);
+      setPuzzleOn(false);
+      setOffsets({});
     }
     // Swap straight to the rebuilt layers — no empty flash in between.
     setModelFiles(customFiles);
@@ -360,7 +439,7 @@ export function StudioConfigurator({
   useEffect(() => {
     const t = setTimeout(() => measure(true), 60);
     return () => clearTimeout(t);
-  }, [cityCtl, buildingEdits, modelFiles, measure]);
+  }, [cityCtl, buildingEdits, markers, modelFiles, measure]);
 
   // Rebuild the frame when its options or the model's footprint change.
   // Rounded so a re-measure that moves nothing doesn't rebuild.
@@ -392,6 +471,111 @@ export function StudioConfigurator({
       clearTimeout(t);
     };
   }, [frameOn, frameOpts, tileW, tileD, turn, outline]);
+
+  // Cut the puzzle again whenever the model or the puzzle settings change. The
+  // model stays in the scene (hidden), so the cut is always of what would print.
+  const tileH = dims ? Math.round(dims.h * 10) / 10 : 0;
+  useEffect(() => {
+    setPuzzleStale(true);
+    dropSource();
+  }, [cityCtl, buildingEdits, markers, modelFiles, tileW, tileD, tileH, turn]);
+  /** Not while the model itself is being worked on. */
+  const puzzlePaused = activeTab === "buildings" || mode !== null;
+  useEffect(() => {
+    if (!puzzleOn || puzzlePaused || !tileW || !tileD) {
+      dropSource();
+      return setPuzzleBusy(false);
+    }
+    const abort = new AbortController();
+    setPuzzlePct(0);
+    setPuzzleBusy(true);
+    const t = setTimeout(async () => {
+      const mesh = meshRef.current;
+      if (!mesh) return setPuzzleBusy(false);
+      try {
+        const entries = (puzzleSource.current ??= collectTransformedMeshes(mesh, [0, 0]));
+        const cut = await cutInBackground(entries, puzzleOpts, { signal: abort.signal, onProgress: showCut });
+        if (abort.signal.aborted) return disposePieces(cut);
+        setPieces((old) => {
+          disposePieces(old);
+          return cut;
+        });
+        setPuzzleStale(false);
+      } catch (err) {
+        console.error(err);
+        if (!abort.signal.aborted) setPuzzleNote("Couldn't cut this model. Try other settings.");
+      } finally {
+        if (!abort.signal.aborted) setPuzzleBusy(false);
+      }
+    }, 400);
+    return () => {
+      abort.abort();
+      clearTimeout(t);
+    };
+  }, [puzzleOn, puzzlePaused, puzzleOpts, cityCtl, buildingEdits, markers, modelFiles, tileW, tileD, tileH, turn, showCut]);
+
+  /** Pieces side by side on the printer's bed(s). */
+  const plateLayout = (list: PuzzlePiece[]) => layOut(list, usableBed(printer, printer.bed[0], printer.bed[1], BED_MARGIN + 3));
+
+  function arrangePuzzle(how: "together" | "apart" | "plate") {
+    if (how === "together") return setOffsets({});
+    if (how === "apart") return setOffsets(spreadOut(pieces, 14));
+    const next = printer.bed[0] * 1.1;
+    setOffsets(Object.fromEntries(plateLayout(pieces).map((p) => [p.id, { x: p.x + p.plate * next, y: p.y }])));
+  }
+
+  const movePiece = useCallback(
+    (id: string, at: Offset) =>
+      setOffsets((all) => {
+        const piece = pieces.find((p) => p.id === id);
+        return piece ? { ...all, [id]: snapPiece(piece, at, pieces, all) } : all;
+      }),
+    [pieces]
+  );
+
+  const puzzleShown = puzzleOn && !puzzlePaused && !puzzleStale && pieces.length > 0 && !!seat;
+  const puzzleView = useMemo(
+    () =>
+      puzzleShown && seat
+        ? {
+            pieces,
+            offsets,
+            position: [seat.x, seat.y, seat.z] as [number, number, number],
+            interactive: activeTab === "puzzle",
+            onMove: movePiece,
+          }
+        : null,
+    [puzzleShown, pieces, offsets, seat, activeTab, movePiece]
+  );
+
+  /** The puzzle for a download, laid out for printing. Cut again only if the one on screen is out of date. */
+  async function puzzlePieces(mesh: THREE.Object3D): Promise<LaidOutPiece[]> {
+    let cut: PuzzlePiece[];
+    if (pieces.length && !puzzleStale && !puzzleBusy) {
+      cut = pieces.map((p) => ({ ...p, parts: p.parts.map((e) => ({ ...e, geometry: e.geometry.clone() })) }));
+    } else {
+      setPuzzlePct(0);
+      setExportCut(true);
+      try {
+        await new Promise((r) => setTimeout(r, 30)); // let the notice show first
+        const entries = collectTransformedMeshes(mesh, [0, 0]);
+        cut = await cutInBackground(entries, puzzleOpts, { onProgress: showCut });
+        entries.forEach((e) => e.geometry.dispose());
+      } finally {
+        setExportCut(false);
+      }
+    }
+    if (!cut.length) throw new Error("No puzzle pieces to export.");
+    const spots = new Map(plateLayout(cut).map((s) => [s.id, s]));
+    return cut
+      .map((p) => {
+        const s = spots.get(p.id)!;
+        const name = `Piece ${p.row + 1}-${p.col + 1}`;
+        p.parts.forEach((e) => e.geometry.translate(s.x, s.y, 0));
+        return { name, plate: s.plate, parts: p.parts.map((e) => ({ ...e, name: `${name} ${e.name}` })) };
+      })
+      .sort((a, b) => a.plate - b.plate);
+  }
 
   function openFrame() {
     setFrameOn(true);
@@ -623,11 +807,14 @@ export function StudioConfigurator({
     try {
       if (format === "3mf") {
         const withFrame = !!(frameOn && frame);
+        const cut = puzzleOn ? await puzzlePieces(mesh) : null;
         if (ml.hosted) {
-          // OBJ + MTL → the host builds a multi-colour 3MF; the frame goes on plate 2.
-          const plates = [modelParts(mesh), ...(withFrame && frame ? [frameParts(frame)] : [])];
-          const { buffers, mtl } = buildObj(plates);
-          plates[0].forEach((p) => p.geometry.dispose());
+          // OBJ + MTL → the host builds a multi-colour 3MF; the frame goes on the last plate.
+          const model: ObjPart[][] = [];
+          if (cut) for (const p of cut) (model[p.plate] ??= []).push(...p.parts);
+          else model.push(modelParts(mesh));
+          const { buffers, mtl } = buildObj([...model, ...(withFrame && frame ? [frameParts(frame)] : [])]);
+          model.flat().forEach((p) => p.geometry.dispose());
           await sendToHost({
             fileName: `${fileBase}.obj`,
             format: "obj",
@@ -641,16 +828,26 @@ export function StudioConfigurator({
         const blob = await exportTo3MF(mesh, {
           printerId,
           extra: withFrame && frame ? [framePlate(frame)] : [],
+          pieces: cut ?? undefined,
         });
+        const plates = cut ? Math.max(...cut.map((p) => p.plate)) + 1 : 1;
+        cut?.forEach((p) => p.parts.forEach((e) => e.geometry.dispose()));
         saveLocally(blob, `${fileBase}.3mf`);
         const colorNote =
           (cityCtl.enableColors
             ? " — colors included"
             : " — single color. Turn on Filament Colors for a multi-color file") +
-          (withFrame ? ". Frame is on plate 2." : ".");
+          (cut ? `. ${cut.length} puzzle pieces on ${plates} plate${plates > 1 ? "s" : ""}` : "") +
+          (withFrame ? `. Frame is on plate ${plates + 1}.` : ".");
         setDownloadNotice(`3MF file ready${colorNote}`);
       } else {
-        const entries = modelParts(mesh);
+        // One mesh, so a puzzle's plates sit next to each other in it.
+        const entries = puzzleOn
+          ? (await puzzlePieces(mesh)).flatMap((p) => {
+              p.parts.forEach((e) => e.geometry.translate(p.plate * printer.bed[0] * 1.1, 0, 0));
+              return p.parts;
+            })
+          : modelParts(mesh);
         const buffer = await stlBuffer(entries.map((e) => e.geometry));
         entries.forEach((e) => e.geometry.dispose());
         if (ml.hosted) {
@@ -775,9 +972,11 @@ export function StudioConfigurator({
             files={modelFiles}
             cityControls={cityCtl}
             buildings={buildingEditor}
+            markers={markerEditor}
+            puzzle={puzzleView}
             onTarget={handleTarget}
             onTransform={syncFromMesh}
-            compass={compass}
+            scale={sceneScale}
             frame={
               frameOn && frame && seat
                 ? {
@@ -792,8 +991,14 @@ export function StudioConfigurator({
           />
           </Suspense>
 
+          {(puzzleBusy || exportCut) && <CuttingNotice pct={puzzlePct} pieces={puzzleOpts.rows * puzzleOpts.cols} />}
+
           <div className="pointer-events-none absolute bottom-4 left-1/2 hidden -translate-x-1/2 rounded-full border border-cream/[0.12] bg-deep/60 px-[13px] py-[7px] font-mono text-[10px] uppercase tracking-[0.16em] text-cream/45 backdrop-blur-[6px] md:block">
-            {editBuildings
+            {puzzleView?.interactive
+              ? "Drag a piece to move it · "
+              : markerEditor.interactive && markers.length
+              ? "Drag a shape to move it · "
+              : editBuildings
               ? "Click a building · Shift-click for more · drag to move · "
               : mode
                 ? "Drag the gizmo · "
@@ -833,10 +1038,11 @@ export function StudioConfigurator({
               { id: "city" as const, label: "Manipulate City", icon: <Building2  size={18} /> },
               
               
-              { id: "buildings" as const, label: "Edit Buildings · Pro", icon: <MousePointerClick size={18} /> },
+              { id: "buildings" as const, label: "Edit & Shapes · Pro", icon: <MousePointerClick size={18} /> },
               ...(type !== "building" ? [{ id: "colors" as const, label: "Filament Colors", icon: <Palette  size={18} /> }] : []),
               { id: "size" as const, label: "Size & Printer", icon: <Ruler size={18} /> },
               { id: "frame" as const, label: "Frame", icon: <Frame size={18} /> },
+              { id: "puzzle" as const, label: "Puzzle · Pro", icon: <Puzzle size={18} /> },
             ].map((item) => {
               const active = activeTab === item.id;
               return (
@@ -898,12 +1104,14 @@ export function StudioConfigurator({
                       {activeTab === "city" && "01"}
                       {activeTab === "buildings" && "02"}
                       {activeTab === "colors" && "03"}
+                      {activeTab === "puzzle" && "06"}
                     </span>
                     <h3 className="m-0 font-display text-[17px] font-medium capitalize text-cream">
                       {activeTab === "size" && "Size & Printer"}
                       {activeTab === "frame" && "Frame"}
                       {activeTab === "city" && "Manipulate City"}
-                      {activeTab === "buildings" && "Edit Buildings"}
+                      {activeTab === "buildings" && (editWhat === "shapes" ? "Shapes & SVG" : "Edit Buildings")}
+                      {activeTab === "puzzle" && "Puzzle"}
                       {activeTab === "colors" && "Filament Colors"}
                     </h3>
                   </div>
@@ -1160,6 +1368,70 @@ export function StudioConfigurator({
 
                 {/* Tab 2: Edit Buildings (Pro) */}
                 {activeTab === "buildings" && (
+                  <div className="mb-4 grid grid-cols-2 gap-1 rounded-xl border border-cream/[0.12] bg-cream/[0.03] p-1">
+                    {(["buildings", "shapes"] as const).map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        aria-pressed={editWhat === k}
+                        onClick={() => {
+                          setEditWhat(k);
+                          if (k === "shapes") setEditing(false); // one tool gets the clicks
+                          else setSelectedMarker(null);
+                        }}
+                        className={`rounded-lg py-1.5 text-[12.5px] font-medium transition-colors ${
+                          editWhat === k ? "seg-on" : "text-cream/60 hover:text-cream"
+                        }`}
+                      >
+                        {k === "buildings" ? "Buildings" : "Shapes & SVG"}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {activeTab === "buildings" &&
+                  editWhat === "shapes" &&
+                  (pro.owned ? (
+                    <ShapesPanel
+                      markers={markers}
+                      selected={selectedMarker}
+                      onSelect={setSelectedMarker}
+                      onChange={setMarkers}
+                      onAdd={addMarker}
+                      modelSize={dims}
+                    />
+                  ) : (
+                    <ProPitch
+                      pro={pro}
+                      note={shapeNote}
+                      onTry={() => (pro.available ? void pro.unlock() : setShapeNote(PRO_ELSEWHERE))}
+                      title="Mark the places that matter"
+                      points={[
+                        "12 shapes — heart, star, pin, home…",
+                        "Or upload your own SVG logo",
+                        "Drag it anywhere on the land",
+                        "Set its size, height, turn and colour",
+                      ]}
+                    />
+                  ))}
+
+                {activeTab === "puzzle" && (
+                  <PuzzlePanel
+                    pro={pro}
+                    note={puzzleNote}
+                    enabled={puzzleOn}
+                    onEnabled={setPuzzle}
+                    opts={puzzleOpts}
+                    onOpts={patchPuzzle}
+                    busy={puzzleBusy}
+                    pct={puzzlePct}
+                    count={puzzleStale ? 0 : pieces.length}
+                    size={dims}
+                    arranged={Object.values(offsets).some((o) => o.x || o.y)}
+                    onArrange={arrangePuzzle}
+                  />
+                )}
+
+                {activeTab === "buildings" && editWhat === "buildings" && (
                   <BuildingsPanel
                     pro={pro}
                     note={buildingNote}

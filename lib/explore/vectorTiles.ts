@@ -160,7 +160,8 @@ function readTile(tile: VectorTile, tx: number, ty: number, shape: FrameShape, c
     const cls = String(p.class || "");
     const width = ROAD_WIDTH[cls];
     if (!width) return;
-    for (const line of lines(f, sq, L)) data.roads.push({ line, width, kind: roadKind(cls) });
+    const bridge = p.brunnel === "bridge" ? { bridge: true, layer: Number(p.layer) || 1 } : null;
+    for (const line of lines(f, sq, L)) data.roads.push({ line, width, kind: roadKind(cls), ...bridge });
   });
 
   each("landcover", (f, sq, L) => {
